@@ -521,6 +521,7 @@ bool Processor::run() {
                   m_config.precision_rungs, m_config.dp_candidates,
                   m_config.lattice_sweeps);
     opt.set_messages(&m_messages);
+    if (m_config.batch_pricer) opt.set_batch_pricer(m_config.batch_pricer);
     if (!reuse_edges.empty())
         opt.set_reuse_edges(std::move(reuse_edges));
     std::vector<BlockParams> blocks;

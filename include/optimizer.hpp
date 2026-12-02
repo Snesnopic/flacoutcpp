@@ -257,6 +257,32 @@ struct ReuseEdge {
  */
 using ParallelFor = std::function<void(std::size_t n, const std::function<void(std::size_t)>& body)>;
 
+/**
+ * @brief One quantized LPC predictor of a subframe, to be priced by a BatchPricer.
+ */
+struct PricingCandidate {
+    int32_t qc[32]; ///< Quantized coefficients; the first @c order are used.
+    int32_t order;  ///< Predictor order, 1-32.
+    int32_t shift;  ///< Right shift applied to every prediction.
+};
+
+/**
+ * @brief Prices many predictors of one subframe at once, for instance on a GPU.
+ *
+ * Receives the subframe's samples with their wasted bits shifted out, its
+ * length, the bound under which a predictor's dot products fit an int32
+ * accumulator (0 = no such bound; a hint, the results must not depend on it),
+ * and the candidates. Writes, for each candidate, exactly the Rice cost
+ * Optimizer::calculate_rice_cost gives its residuals, as
+ * Optimizer::price_candidates does. Returns false to have the search price
+ * them itself. Called from the search's worker threads, possibly concurrently.
+ * Only the exhaustive sweep over every precision uses it.
+ */
+using BatchPricer = std::function<bool(const int32_t* shifted, uint32_t bsize,
+                                       int64_t max_sum_abs_qc,
+                                       const PricingCandidate* candidates,
+                                       std::size_t count, uint32_t* rice_out)>;
+
 /// @brief Severity of a message handed to a MessageSink.
 enum class MessageLevel { error, warning, info };
 
@@ -357,6 +383,21 @@ public:
     void set_parallel_for(ParallelFor pf) { m_parallel_for = std::move(pf); }
 
     /**
+     * @brief Price the exhaustive sweep's candidates through @p pricer, a
+     * subframe at a time. The output does not change.
+     */
+    void set_batch_pricer(BatchPricer pricer) { m_batch_pricer = std::move(pricer); }
+
+    /**
+     * @brief The reference BatchPricer: residuals and Rice cost of every
+     * candidate, computed here exactly as the search computes them.
+     */
+    static void price_candidates(const int32_t* shifted, uint32_t bsize,
+                                 int64_t max_sum_abs_qc,
+                                 const PricingCandidate* candidates,
+                                 std::size_t count, uint32_t* rice_out);
+
+    /**
      * @brief Report progress lines through @p m instead of printing them to
      * stdout. @p m must outlive every run of this Optimizer.
      */
@@ -388,7 +429,8 @@ public:
         unsigned                    max_candidates = 0,
         unsigned                    patience = 0,
         unsigned                    precision_rungs = 0,
-        unsigned                    lattice_sweeps = 0);
+        unsigned                    lattice_sweeps = 0,
+        const BatchPricer*          pricer = nullptr);
 
 private:
     /// @cond INTERNAL
@@ -456,6 +498,7 @@ private:
     std::vector<WindowType> m_windows;
     unsigned              m_max_threads;
     ParallelFor           m_parallel_for;
+    BatchPricer           m_batch_pricer;
     detail::Messages*     m_messages = nullptr;
     bool                  m_exhaustive;
     bool                  m_verbose;

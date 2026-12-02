@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cstdlib>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -463,6 +464,14 @@ int main(int argc, char* argv[]) {
         if (!cfg.copy_metadata) std::cout << "Metadata copying disabled.\n";
     }
 
+    // test hook: route the exhaustive sweep through the bulk path, priced by the reference pricer
+    if (std::getenv("FLACOUT_TEST_BATCH_PRICER")) {
+        cfg.batch_pricer = [](const int32_t* shifted, uint32_t bsize, int64_t bound,
+                              const flacoutcpp::PricingCandidate* c, std::size_t n, uint32_t* out) {
+            flacoutcpp::Optimizer::price_candidates(shifted, bsize, bound, c, n, out);
+            return true;
+        };
+    }
     if (!flacoutcpp::optimise(input, output, cfg)) {
         std::cerr << "Optimisation failed.\n";
         return EXIT_FAILURE;

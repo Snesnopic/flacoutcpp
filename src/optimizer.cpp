@@ -1923,6 +1923,20 @@ uint32_t Optimizer::calculate_rice_cost(
 }
 
 
+void Optimizer::price_candidates(const int32_t* shifted, uint32_t bsize, int64_t max_sum_abs_qc,
+                                 const PricingCandidate* candidates, std::size_t count,
+                                 uint32_t* rice_out)
+{
+    std::vector<int32_t> residuals(bsize);
+    for (std::size_t i = 0; i < count; ++i) {
+        const PricingCandidate& c = candidates[i];
+        compute_lpc_residuals(shifted, bsize, c.qc, c.order, c.shift, residuals.data(), nullptr,
+                              max_sum_abs_qc);
+        rice_out[i] = calculate_rice_cost(residuals.data(), bsize, (uint32_t)c.order, nullptr);
+    }
+}
+
+
 // ============================================================
 // Coefficient quantization
 // ============================================================
@@ -2107,7 +2121,7 @@ SubframeParams Optimizer::optimize_subframe(
     const int32_t* samples, uint32_t bsize, uint32_t bps,
     const std::vector<WindowType>& windows,
     unsigned max_candidates, unsigned patience, unsigned precision_rungs,
-    unsigned lattice_sweeps)
+    unsigned lattice_sweeps, const BatchPricer* pricer)
 {
     SubframeParams best{};
     best.bits_cost = std::numeric_limits<uint32_t>::max();
@@ -2528,7 +2542,56 @@ SubframeParams Optimizer::optimize_subframe(
             return true;
         };
 
-        if (max_candidates == 0) {
+        // ---- Exhaustive, priced in bulk by the caller's BatchPricer ----
+        // Every (window, order, precision) candidate is quantized here, priced
+        // in one call, then scanned in the order the loop below visits them,
+        // keeping the first strictly cheaper one. The loop's breaks only skip
+        // candidates whose header alone already reaches the best cost, which
+        // could not have won, and its memo only avoids repricing identical
+        // predictors, so the winner is the same.
+        bool priced_in_bulk = false;
+        if (max_candidates == 0 && !(precision_rungs > 0 && precision_rungs < precisions.size()) &&
+            pricer != nullptr && *pricer) {
+            std::vector<PricingCandidate> cands;
+            std::vector<uint8_t> cand_prec;
+            cands.reserve(windows.size() * (size_t)max_order * precisions.size());
+            cand_prec.reserve(cands.capacity());
+            for (WindowType wt : windows) {
+                if (!analyse_window(wt, nullptr)) continue;
+                for (int ord = 1; ord <= max_order; ++ord) {
+                    const float* lpc = all_lpc[ord - 1];
+                    const int log2cmax = lpc_log2cmax(lpc, ord);
+                    for (const int prec : precisions) {
+                        PricingCandidate c{};
+                        bool clamped = false;
+                        if (!quantize_lpc_coeffs(lpc, ord, prec, log2cmax, c.qc, &c.shift, &clamped))
+                            continue;
+                        c.order = ord;
+                        cands.push_back(c);
+                        cand_prec.push_back((uint8_t)prec);
+                    }
+                }
+            }
+            std::vector<uint32_t> rice(cands.size());
+            if (cands.empty() ||
+                (*pricer)(shifted.data(), bsize, max_sum_abs_qc, cands.data(), cands.size(), rice.data())) {
+                for (size_t i = 0; i < cands.size(); ++i) {
+                    const PricingCandidate& c = cands[i];
+                    const uint32_t hdr = hdr_fixed + (uint32_t)c.order * (eff_bps + (uint32_t)cand_prec[i]);
+                    const uint32_t cost = hdr + 6u + rice[i];
+                    if (cost < best_lpc_cost) {
+                        best_lpc_cost = cost;
+                        bl_ord = c.order; bl_prec = cand_prec[i]; bl_shift = c.shift;
+                        std::memcpy(bl_qc, c.qc, (size_t)c.order * sizeof(int32_t));
+                    }
+                }
+                priced_in_bulk = true;
+            }
+        }
+
+        if (priced_in_bulk) {
+            // done above
+        } else if (max_candidates == 0) {
             // ---- Exhaustive: every (window, order) pair ----
             for (WindowType wt : windows) {
                 if (!analyse_window(wt, nullptr)) continue;
@@ -3069,7 +3132,8 @@ std::vector<BlockParams> Optimizer::find_optimal_block_partitioning(
         if (m_channels == 1) {
             bp.stereo_mode  = 0;
             bp.subframes[0] = optimize_subframe(pcm_data[0].data(),
-                                                (uint32_t)total_samples, m_bps, m_windows, m_max_candidates, m_patience, m_precision_rungs, m_lattice_sweeps);
+                                                (uint32_t)total_samples, m_bps, m_windows, m_max_candidates, m_patience, m_precision_rungs, m_lattice_sweeps,
+                                                m_batch_pricer ? &m_batch_pricer : nullptr);
         } else {
             uint32_t best_bits = std::numeric_limits<uint32_t>::max();
             for (int mode : {0, 8, 9, 10}) {
@@ -3084,8 +3148,10 @@ std::vector<BlockParams> Optimizer::find_optimal_block_partitioning(
                 // mode 9 = right+side: ch0 is side (needs +1 bit), ch1 is right
                 uint32_t bps0 = (mode == 9) ? m_bps + 1 : m_bps;
                 uint32_t bps1 = (mode == 9) ? m_bps     : (mode == 0 ? m_bps : m_bps + 1);
-                SubframeParams s0 = optimize_subframe(ch0.data(), (uint32_t)total_samples, bps0, m_windows, m_max_candidates, m_patience, m_precision_rungs, m_lattice_sweeps);
-                SubframeParams s1 = optimize_subframe(ch1.data(), (uint32_t)total_samples, bps1, m_windows, m_max_candidates, m_patience, m_precision_rungs, m_lattice_sweeps);
+                SubframeParams s0 = optimize_subframe(ch0.data(), (uint32_t)total_samples, bps0, m_windows, m_max_candidates, m_patience, m_precision_rungs, m_lattice_sweeps,
+                                                m_batch_pricer ? &m_batch_pricer : nullptr);
+                SubframeParams s1 = optimize_subframe(ch1.data(), (uint32_t)total_samples, bps1, m_windows, m_max_candidates, m_patience, m_precision_rungs, m_lattice_sweeps,
+                                                m_batch_pricer ? &m_batch_pricer : nullptr);
                 if (s0.bits_cost + s1.bits_cost < best_bits) {
                     best_bits = s0.bits_cost + s1.bits_cost;
                     bp.stereo_mode  = mode;
@@ -3692,7 +3758,8 @@ BlockParams Optimizer::compute_block(
     if (m_channels == 1) {
         bp.stereo_mode  = 0;
         bp.subframes[0] = optimize_subframe(
-            &pcm_data[0][sample_start], block_size, m_bps, wins, m_max_candidates, patience, m_precision_rungs, m_lattice_sweeps);
+            &pcm_data[0][sample_start], block_size, m_bps, wins, m_max_candidates, patience, m_precision_rungs, m_lattice_sweeps,
+                                                m_batch_pricer ? &m_batch_pricer : nullptr);
     } else {
         uint32_t best_bits = std::numeric_limits<uint32_t>::max();
 
@@ -3728,7 +3795,8 @@ BlockParams Optimizer::compute_block(
             if (have[sig]) return cache[sig];
             uint32_t sig_bps;
             const int32_t* smp = sig_data(sig, sig_bps);
-            cache[sig] = optimize_subframe(smp, block_size, sig_bps, wins, m_max_candidates, patience, m_precision_rungs, m_lattice_sweeps);
+            cache[sig] = optimize_subframe(smp, block_size, sig_bps, wins, m_max_candidates, patience, m_precision_rungs, m_lattice_sweeps,
+                                                m_batch_pricer ? &m_batch_pricer : nullptr);
             have[sig] = true;
             return cache[sig];
         };

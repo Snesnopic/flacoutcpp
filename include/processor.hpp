@@ -54,6 +54,11 @@ struct ProcessorConfig {
     ParallelFor parallel_for;
 
     /**
+     * @brief Bulk pricer for the exhaustive sweep; see Config::batch_pricer.
+     */
+    BatchPricer batch_pricer;
+
+    /**
      * @brief Exact-search mode: fully encode every block-partitioning choice
      * (and every stereo mode) instead of pricing them by estimate. Orthogonal
      * to `max_candidates`.

@@ -1,7 +1,9 @@
 #include "frame_writer.hpp"
+#include <array>
 #include <cstring>
 #include <cassert>
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 
 namespace flacoutcpp {
@@ -191,37 +193,37 @@ std::vector<uint8_t> FrameWriter::write_frame(
     const int      sm       = params.stereo_mode;
 
     // --- Build transformed channel buffers ---------------------------------
-    // For joint-stereo modes we must encode the *decorrelated* signal,
-    // but the PCM stored in pcm_data is always L/R.
-    std::vector<std::vector<int32_t>> ch(nch);
-    uint32_t bps_ch[2] = { bps, bps };   // effective bps per channel
+    // for joint-stereo modes we encode the decorrelated signal, while pcm_data is always L/R
+    assert(nch >= 1 && nch <= 8);
+    assert(params.subframes.size() >= nch);
+    std::array<uint32_t, 8> bps_ch;
+    bps_ch.fill(bps);   // effective bps per channel
+
+    std::vector<int32_t> mid;
+    std::vector<int32_t> side32;
+    std::vector<int64_t> side64;
+    int side_ch = -1;
+    int mid_ch  = -1;
 
     if (nch == 2 && sm != 0) {
         const auto& L = pcm_data[0];
         const auto& R = pcm_data[1];
-        ch[0].resize(bsize);
-        ch[1].resize(bsize);
-        for (uint32_t i = 0; i < bsize; ++i) {
-            int32_t l = L[sample_number + i];
-            int32_t r = R[sample_number + i];
-            if (sm == 8) {          // Left-Side
-                ch[0][i] = l;
-                ch[1][i] = l - r;
-                bps_ch[1] = bps + 1;
-            } else if (sm == 9) {   // Right-Side
-                ch[0][i] = l - r;
-                ch[1][i] = r;
-                bps_ch[0] = bps + 1;
-            } else {                // Mid-Side (10)
-                ch[0][i] = (l + r) >> 1;
-                ch[1][i] = l - r;
-                bps_ch[1] = bps + 1;
-            }
+        side_ch = (sm == 9) ? 0 : 1;
+        bps_ch[(size_t)side_ch] = bps + 1;
+        if (sm == 10) {
+            mid_ch = 0;
+            mid.resize(bsize);
+            for (uint32_t i = 0; i < bsize; ++i)
+                mid[i] = (int32_t)(((int64_t)L[sample_number + i] + (int64_t)R[sample_number + i]) >> 1);
         }
-    } else {
-        for (uint32_t c = 0; c < nch; ++c) {
-            ch[c].assign(pcm_data[c].begin() + sample_number,
-                         pcm_data[c].begin() + sample_number + bsize);
+        if (bps == 32) {
+            side64.resize(bsize);
+            for (uint32_t i = 0; i < bsize; ++i)
+                side64[i] = (int64_t)L[sample_number + i] - (int64_t)R[sample_number + i];
+        } else {
+            side32.resize(bsize);
+            for (uint32_t i = 0; i < bsize; ++i)
+                side32[i] = (int32_t)((int64_t)L[sample_number + i] - (int64_t)R[sample_number + i]);
         }
     }
 
@@ -272,7 +274,15 @@ std::vector<uint8_t> FrameWriter::write_frame(
 
     // --- Subframes ---------------------------------------------------------
     for (uint32_t c = 0; c < nch; ++c) {
-        write_subframe(bw, params.subframes[c], ch[c].data(), bsize, bps_ch[c]);
+        if ((int)c == side_ch && bps == 32) {
+            write_subframe(bw, params.subframes[c], side64.data(), bsize, bps_ch[c]);
+        } else if ((int)c == side_ch) {
+            write_subframe(bw, params.subframes[c], side32.data(), bsize, bps_ch[c]);
+        } else if ((int)c == mid_ch) {
+            write_subframe(bw, params.subframes[c], mid.data(), bsize, bps_ch[c]);
+        } else {
+            write_subframe(bw, params.subframes[c], &pcm_data[c][sample_number], bsize, bps_ch[c]);
+        }
     }
 
     // --- Frame footer ------------------------------------------------------
@@ -289,6 +299,94 @@ std::vector<uint8_t> FrameWriter::write_frame(
 // Subframe serialization
 // ============================================================
 
+template <typename SampleT>
+static void write_subframe_impl(
+    BitWriter&            bw,
+    const SubframeParams& sp,
+    const SampleT*        samples,
+    uint32_t              bsize,
+    uint32_t              ch_bps,
+    void (*write_res)(BitWriter&, const SubframeParams&, const int32_t*, uint32_t, int))
+{
+    const int    w    = sp.wasted_bits;
+    const uint32_t eff = ch_bps - (uint32_t)w;   // effective bps for payload
+
+    // subframe header: 0 | type[6] | wasted_bits_flag[+value]
+    bw.write_bits(0, 1);
+
+    switch (sp.mode) {
+        case 0: bw.write_bits(0x00, 6); break;                        // constant
+        case 1: bw.write_bits(0x01, 6); break;                        // verbatim
+        case 2: bw.write_bits(0x08 | sp.order, 6); break;             // fixed
+        case 3: bw.write_bits(0x20 | (sp.order - 1), 6); break;       // lpc
+        default: break;
+    }
+
+    if (w == 0) {
+        bw.write_bits(0, 1);
+    } else {
+        bw.write_bits(1, 1);
+        bw.write_unary((uint32_t)(w - 1));
+    }
+
+    if (sp.mode == 0) {
+        bw.write_signed_bits((int64_t)(samples[0] >> w), (int)eff);
+        return;
+    }
+
+    if (sp.mode == 1) {
+        for (uint32_t i = 0; i < bsize; ++i)
+            bw.write_signed_bits((int64_t)(samples[i] >> w), (int)eff);
+        return;
+    }
+
+    // fixed and lpc share warm-up samples
+    for (int i = 0; i < sp.order; ++i)
+        bw.write_signed_bits((int64_t)(samples[i] >> w), (int)eff);
+
+    std::vector<int32_t> residuals(bsize, 0);
+
+    if (sp.mode == 2) {
+        for (uint32_t i = (uint32_t)sp.order; i < bsize; ++i) {
+            const int64_t s  = (int64_t)(samples[i]     >> w);
+            const int64_t s1 = (i > 0) ? (int64_t)(samples[i - 1] >> w) : 0;
+            const int64_t s2 = (i > 1) ? (int64_t)(samples[i - 2] >> w) : 0;
+            const int64_t s3 = (i > 2) ? (int64_t)(samples[i - 3] >> w) : 0;
+            const int64_t s4 = (i > 3) ? (int64_t)(samples[i - 4] >> w) : 0;
+            int64_t r = 0;
+            switch (sp.order) {
+                case 0: r = s; break;
+                case 1: r = s - s1; break;
+                case 2: r = s - 2 * s1 + s2; break;
+                case 3: r = s - 3 * s1 + 3 * s2 - s3; break;
+                case 4: r = s - 4 * s1 + 6 * s2 - 4 * s3 + s4; break;
+                default: break;
+            }
+            assert(r > std::numeric_limits<int32_t>::min()
+                && r <= std::numeric_limits<int32_t>::max());
+            residuals[i] = (int32_t)r;
+        }
+    } else {
+        bw.write_bits((uint64_t)(sp.lpc_precision - 1), 4);
+        bw.write_signed_bits(sp.lpc_shift, 5);
+        for (int i = 0; i < sp.order; ++i)
+            bw.write_signed_bits(sp.q_coeffs[i], sp.lpc_precision);
+
+        for (uint32_t i = (uint32_t)sp.order; i < bsize; ++i) {
+            const int64_t s = (int64_t)(samples[i] >> w);
+            int64_t pred = 0;
+            for (int j = 0; j < sp.order; ++j)
+                pred += (int64_t)sp.q_coeffs[j] * (int64_t)(samples[i - 1 - j] >> w);
+            const int64_t r = s - (pred >> sp.lpc_shift);
+            assert(r > std::numeric_limits<int32_t>::min()
+                && r <= std::numeric_limits<int32_t>::max());
+            residuals[i] = (int32_t)r;
+        }
+    }
+
+    write_res(bw, sp, residuals.data(), bsize, sp.order);
+}
+
 void FrameWriter::write_subframe(
     BitWriter&            bw,
     const SubframeParams& sp,
@@ -296,92 +394,17 @@ void FrameWriter::write_subframe(
     uint32_t              bsize,
     uint32_t              ch_bps)
 {
-    const int    w    = sp.wasted_bits;
-    const uint32_t eff = ch_bps - (uint32_t)w;   // effective bps for payload
+    write_subframe_impl(bw, sp, samples, bsize, ch_bps, &FrameWriter::write_residual);
+}
 
-    // ---- Subframe header: 0 | type[6] | wasted_bits_flag[+value] ---------
-    // Zero padding bit
-    bw.write_bits(0, 1);
-
-    // 6-bit subframe type
-    switch (sp.mode) {
-        case 0: bw.write_bits(0x00, 6); break;                        // CONSTANT
-        case 1: bw.write_bits(0x01, 6); break;                        // VERBATIM
-        case 2: bw.write_bits(0x08 | sp.order, 6); break;             // FIXED
-        case 3: bw.write_bits(0x20 | (sp.order - 1), 6); break;       // LPC
-        default: break;
-    }
-
-    // Wasted-bits flag + unary-coded count
-    if (w == 0) {
-        bw.write_bits(0, 1);
-    } else {
-        bw.write_bits(1, 1);
-        bw.write_unary((uint32_t)(w - 1));   // (k-1) zeros then a 1
-    }
-
-    // ---- Payload ----------------------------------------------------------
-    if (sp.mode == 0) {
-        // CONSTANT: one sample in eff bits (signed)
-        bw.write_signed_bits(samples[0] >> w, (int)eff);
-        return;
-    }
-
-    if (sp.mode == 1) {
-        // VERBATIM: all samples
-        for (uint32_t i = 0; i < bsize; ++i)
-            bw.write_signed_bits(samples[i] >> w, (int)eff);
-        return;
-    }
-
-    // FIXED and LPC share warm-up samples
-    for (int i = 0; i < sp.order; ++i)
-        bw.write_signed_bits(samples[i] >> w, (int)eff);
-
-    std::vector<int32_t> residuals(bsize);
-
-    if (sp.mode == 2) {
-        // FIXED: compute residuals via finite differences
-        for (uint32_t i = 0; i < bsize; ++i) {
-            int32_t s  = samples[i]     >> w;
-            int32_t s1 = (i > 0) ? (samples[i-1] >> w) : 0;
-            int32_t s2 = (i > 1) ? (samples[i-2] >> w) : 0;
-            int32_t s3 = (i > 2) ? (samples[i-3] >> w) : 0;
-            int32_t s4 = (i > 3) ? (samples[i-4] >> w) : 0;
-            if ((uint32_t)i < (uint32_t)sp.order) {
-                residuals[i] = s;
-            } else {
-                switch (sp.order) {
-                    case 0: residuals[i] = s; break;
-                    case 1: residuals[i] = s - s1; break;
-                    case 2: residuals[i] = s - 2*s1 + s2; break;
-                    case 3: residuals[i] = s - 3*s1 + 3*s2 - s3; break;
-                    case 4: residuals[i] = s - 4*s1 + 6*s2 - 4*s3 + s4; break;
-                }
-            }
-        }
-    } else {
-        // LPC: write precision (4 bits) + shift (5-bit signed) + coefficients
-        bw.write_bits((uint64_t)(sp.lpc_precision - 1), 4);
-        bw.write_signed_bits(sp.lpc_shift, 5);
-        for (int i = 0; i < sp.order; ++i)
-            bw.write_signed_bits(sp.q_coeffs[i], sp.lpc_precision);
-
-        // Compute residuals with the stored quantized coefficients
-        for (uint32_t i = 0; i < bsize; ++i) {
-            int32_t s = samples[i] >> w;
-            if ((uint32_t)i < (uint32_t)sp.order) {
-                residuals[i] = s;
-            } else {
-                int64_t pred = 0;
-                for (int j = 0; j < sp.order; ++j)
-                    pred += (int64_t)sp.q_coeffs[j] * (int64_t)(samples[i-1-j] >> w);
-                residuals[i] = s - (int32_t)(pred >> sp.lpc_shift);
-            }
-        }
-    }
-
-    write_residual(bw, sp, residuals.data(), bsize, sp.order);
+void FrameWriter::write_subframe(
+    BitWriter&            bw,
+    const SubframeParams& sp,
+    const int64_t*        samples,
+    uint32_t              bsize,
+    uint32_t              ch_bps)
+{
+    write_subframe_impl(bw, sp, samples, bsize, ch_bps, &FrameWriter::write_residual);
 }
 
 // ============================================================

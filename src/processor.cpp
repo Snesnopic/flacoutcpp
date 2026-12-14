@@ -4,6 +4,7 @@
 #include "md5.hpp"
 #include "FLAC/stream_decoder.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <cerrno>
@@ -221,6 +222,79 @@ static std::string vendor_from_blocks(
 // ------------------------------------------------------------
 namespace {
 
+// whether the FLAC stream at path decodes, without a decoder error, to samples whose MD5 is digest
+bool decodes_to(const std::string& path, uint32_t channels, uint32_t bps, uint64_t samples,
+                const std::array<uint8_t, 16>& digest, uint64_t trailing_bytes) {
+    const uint64_t offset = id3v2_prefix_size(path);
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in) return false;
+    const uint64_t fsize = (uint64_t)in.tellg();
+    if (fsize < offset + trailing_bytes) return false;
+    const uint64_t limit = fsize - offset - trailing_bytes;
+    in.seekg((std::streamoff)offset, std::ios::beg);
+    if (!in) return false;
+
+    struct Check {
+        std::ifstream& in;
+        uint64_t remaining;
+        uint32_t channels, bps;
+        uint64_t decoded = 0;
+        bool failed = false;
+        detail::MD5 md5{};
+        std::vector<uint8_t> buf{};
+    } c{in, limit, channels, bps, 0, false, {}, {}};
+    const auto read = [](const FLAC__StreamDecoder*, FLAC__byte buffer[], size_t* bytes,
+                         void* data) -> FLAC__StreamDecoderReadStatus {
+        auto& k = *static_cast<Check*>(data);
+        if (k.remaining == 0) {
+            *bytes = 0;
+            return FLAC__STREAM_DECODER_READ_STATUS_END_OF_STREAM;
+        }
+        const size_t want = (size_t)std::min<uint64_t>(*bytes, k.remaining);
+        k.in.read(reinterpret_cast<char*>(buffer), (std::streamsize)want);
+        *bytes = (size_t)k.in.gcount();
+        k.remaining -= *bytes;
+        return *bytes == 0 ? FLAC__STREAM_DECODER_READ_STATUS_END_OF_STREAM
+                           : FLAC__STREAM_DECODER_READ_STATUS_CONTINUE;
+    };
+    const auto write = [](const FLAC__StreamDecoder*, const FLAC__Frame* frame, const FLAC__int32* const buffer[],
+                          void* data) -> FLAC__StreamDecoderWriteStatus {
+        auto& k = *static_cast<Check*>(data);
+        if (frame->header.channels != k.channels || frame->header.bits_per_sample != k.bps) {
+            k.failed = true;
+            return FLAC__STREAM_DECODER_WRITE_STATUS_ABORT;
+        }
+        const uint32_t n = frame->header.blocksize;
+        const int bytes = (int)(k.bps + 7) / 8;
+        k.buf.resize((size_t)n * k.channels * (size_t)bytes);
+        uint8_t* w = k.buf.data();
+        for (uint32_t i = 0; i < n; ++i)
+            for (uint32_t ch = 0; ch < k.channels; ++ch) {
+                const uint32_t v = (uint32_t)buffer[ch][i];
+                for (int b = 0; b < bytes; ++b)
+                    *w++ = (uint8_t)(v >> (b * 8));
+            }
+        k.md5.update(k.buf.data(), k.buf.size());
+        k.decoded += n;
+        return FLAC__STREAM_DECODER_WRITE_STATUS_CONTINUE;
+    };
+    const auto error = [](const FLAC__StreamDecoder*, FLAC__StreamDecoderErrorStatus, void* data) {
+        static_cast<Check*>(data)->failed = true;
+    };
+    FLAC__StreamDecoder* d = FLAC__stream_decoder_new();
+    if (!d) return false;
+    if (FLAC__stream_decoder_init_stream(d, read, nullptr, nullptr, nullptr, nullptr,
+                                         write, nullptr, error, &c)
+        != FLAC__STREAM_DECODER_INIT_STATUS_OK) {
+        FLAC__stream_decoder_delete(d);
+        return false;
+    }
+    const bool ok = FLAC__stream_decoder_process_until_end_of_stream(d);
+    FLAC__stream_decoder_finish(d);
+    FLAC__stream_decoder_delete(d);
+    return ok && !c.failed && c.decoded == samples && c.md5.digest() == digest;
+}
+
 constexpr size_t SEEKPOINT_BYTES = 18;
 constexpr uint64_t SEEKPOINT_PLACEHOLDER = ~(uint64_t)0;
 
@@ -352,6 +426,11 @@ bool Processor::run() {
                             : "the STREAMINFO of " + m_input + " gives no sample count");
         return false;
     }
+    if (ok && (m_channels > 8 || m_bps < 4 || m_bps > 32)) {
+        m_messages.report(MessageLevel::error, m_input + " has " + std::to_string(m_channels) + " channels of "
+                          + std::to_string(m_bps) + " bits; flacoutcpp encodes 1-8 channels of 4-32 bits");
+        return false;
+    }
 
     // Parallel decode. libFLAC is single-threaded and its decode is a fixed cost
     // the search cannot hide: measured at 0.24 s of a 1.05 s run on a 4.7-minute
@@ -445,7 +524,7 @@ bool Processor::run() {
             uint8_t* w = buf.data();
             for (uint64_t i = 0; i < n; ++i)
                 for (uint32_t c = 0; c < m_channels; ++c) {
-                    const int32_t v = m_pcm_data[c][at + i];
+                    const uint32_t v = (uint32_t)m_pcm_data[c][at + i];
                     for (int b = 0; b < bytes_per_sample; ++b)
                         *w++ = (uint8_t)(v >> (b * 8));
                 }
@@ -881,6 +960,23 @@ bool Processor::run() {
         m_messages.report(MessageLevel::warning, std::move(w));
     }
 
+    // the output replaces the input only if it decodes to the input's audio
+    uint64_t trailing_bytes = 0;
+    if (m_config.copy_metadata && m_frame_pos_ok && !m_input_frames.empty()) {
+        std::ifstream inf_sz(m_input, std::ios::binary | std::ios::ate);
+        if (inf_sz) {
+            const uint64_t in_sz = (uint64_t)inf_sz.tellg();
+            if (in_sz > m_input_frames.back().byte_end)
+                trailing_bytes = in_sz - m_input_frames.back().byte_end;
+        }
+    }
+    if (!decodes_to(tmp_output, m_channels, m_bps, m_total_samples, md5_digest, trailing_bytes)) {
+        m_messages.report(MessageLevel::error, "the encoded output of " + m_input
+                          + " does not decode to its audio");
+        std::remove(tmp_output.c_str());
+        return false;
+    }
+
     if (std::rename(tmp_output.c_str(), m_output.c_str()) != 0) {
         const int err = errno;
         m_messages.report(MessageLevel::error, "could not finalize output file: " + m_output
@@ -1063,12 +1159,23 @@ FLAC__StreamDecoderWriteStatus Processor::write_callback(
     uint32_t nch   = frame->header.channels;
     uint32_t bsize = frame->header.blocksize;
 
-    // libFLAC does not hold a frame to STREAMINFO's channel count, and every
-    // buffer from here on is sized by it
+    // libFLAC does not hold a frame to STREAMINFO's shape, and every buffer from here on is sized by it
     if (nch != self->m_channels) {
         self->m_messages.report(MessageLevel::error,
             "the STREAMINFO of " + self->m_input + " declares " + std::to_string(self->m_channels)
             + " channels, one of its frames has " + std::to_string(nch));
+        return FLAC__STREAM_DECODER_WRITE_STATUS_ABORT;
+    }
+    if (frame->header.bits_per_sample != self->m_bps) {
+        self->m_messages.report(MessageLevel::error,
+            "the STREAMINFO of " + self->m_input + " declares " + std::to_string(self->m_bps)
+            + " bits per sample, one of its frames has " + std::to_string(frame->header.bits_per_sample));
+        return FLAC__STREAM_DECODER_WRITE_STATUS_ABORT;
+    }
+    if (self->m_max_blocksize > 0 && bsize > self->m_max_blocksize) {
+        self->m_messages.report(MessageLevel::error,
+            "the STREAMINFO of " + self->m_input + " declares max blocksize "
+            + std::to_string(self->m_max_blocksize) + ", one of its frames has " + std::to_string(bsize));
         return FLAC__STREAM_DECODER_WRITE_STATUS_ABORT;
     }
 

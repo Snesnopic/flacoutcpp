@@ -39,9 +39,9 @@ public:
      * @brief Write a signed value in two's complement, MSB-first.
      * 
      * @param value The signed value to write.
-     * @param n     The number of bits to write (1..32).
+     * @param n     The number of bits to write (1..64).
      */
-    void write_signed_bits(int32_t value, int n);
+    void write_signed_bits(int64_t value, int n);
 
     /**
      * @brief Write a value in unary code: @c value zeroes followed by a 1.

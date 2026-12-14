@@ -126,6 +126,13 @@ private:
         uint32_t              bsize,
         uint32_t              ch_bps
     );
+    static void write_subframe(
+        BitWriter&            bw,
+        const SubframeParams& sp,
+        const int64_t*        samples,
+        uint32_t              bsize,
+        uint32_t              ch_bps
+    );
 
     // Compute and write the Rice-partitioned residual section.
     static void write_residual(

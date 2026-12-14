@@ -221,10 +221,10 @@ struct SubframeParams {
  * FrameWriter::write_frame().
  */
 struct BlockParams {
-    uint32_t       block_size;    ///< Number of samples in this frame.
-    int            stereo_mode;   ///< Channel coupling: 0=Independent, 8=Left-Side, 9=Right-Side, 10=Mid-Side.
-    SubframeParams subframes[2];  ///< Per-channel subframe parameters (index 0 = left/mid, 1 = right/side).
-    uint32_t       total_bits;    ///< Sum of subframe bits (header bits excluded).
+    uint32_t       block_size  = 0; ///< Number of samples in this frame.
+    int            stereo_mode = 0; ///< Channel coupling: 0=Independent, 8=Left-Side, 9=Right-Side, 10=Mid-Side.
+    std::vector<SubframeParams> subframes; ///< Per-channel subframe parameters (for stereo: 0 = left/mid, 1 = right/side).
+    uint32_t       total_bits  = 0; ///< Sum of subframe bits (header bits excluded).
     int32_t        reuse_index = -1; ///< ≥0: emit input frame #reuse_index verbatim (frame reuse) instead of encoding; other fields besides block_size are unused.
 };
 
@@ -300,8 +300,8 @@ public:
     /**
      * @brief Construct an Optimizer for a specific stream format.
      *
-     * @param channels     Number of audio channels (1 or 2).
-     * @param bps          Bits per sample (e.g. 16, 24).
+     * @param channels     Number of audio channels (1–8).
+     * @param bps          Bits per sample (4–32).
      * @param sample_rate  Stream sample rate in Hz (prices frame headers in the DP).
      * @param windows      Apodization windows to test.  Empty → the default
      *                     set (all 26 standard windows under -e).
@@ -390,6 +390,16 @@ public:
         unsigned                    precision_rungs = 0,
         unsigned                    lattice_sweeps = 0);
 
+    [[nodiscard]] static SubframeParams optimize_subframe_wide(
+        const int64_t*              samples,
+        uint32_t                    bsize,
+        uint32_t                    bps,
+        const std::vector<WindowType>& windows,
+        unsigned                    max_candidates = 0,
+        unsigned                    patience = 0,
+        unsigned                    precision_rungs = 0,
+        unsigned                    lattice_sweeps = 0);
+
 private:
     /// @cond INTERNAL
 
@@ -408,6 +418,19 @@ private:
         const int32_t* samples, uint32_t bsize,
         int mode, int order, int precision, int wasted, int bps,
         SubframeParams* out_params = nullptr);
+
+    template <typename SampleT>
+    [[nodiscard]] static uint32_t estimate_subframe_cost_impl(
+        const SampleT* samples, uint32_t bsize,
+        int mode, int order, int precision, int wasted, int bps,
+        SubframeParams* out_params = nullptr);
+
+    template <typename SampleT>
+    [[nodiscard]] static SubframeParams optimize_subframe_impl(
+        const SampleT* samples, uint32_t bsize, uint32_t bps,
+        const std::vector<WindowType>& windows,
+        unsigned max_candidates, unsigned patience,
+        unsigned precision_rungs, unsigned lattice_sweeps);
 
     static uint32_t calculate_rice_cost(
         const int32_t* residuals, uint32_t block_size,

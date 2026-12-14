@@ -59,8 +59,8 @@ void BitWriter::write_bits(uint64_t value, int n) {
     }
 }
 
-void BitWriter::write_signed_bits(int32_t value, int n) {
-    write_bits((uint64_t)(uint32_t)value, n);
+void BitWriter::write_signed_bits(int64_t value, int n) {
+    write_bits((uint64_t)value, n);
 }
 
 void BitWriter::write_unary(uint32_t value) {

@@ -2065,7 +2065,7 @@ uint32_t Optimizer::estimate_subframe_cost_impl(
         out->lpc_shift = (precision > 0) ? precision - 1 : 0;
     }
 
-    uint32_t header = 8u + (wasted ? (uint32_t)(1 + wasted) : 0u);
+    uint32_t header = 8u + (uint32_t)wasted;
 
     if (mode == 0) {
         for (uint32_t i = 1; i < bsize; ++i)
@@ -2247,7 +2247,7 @@ SubframeParams Optimizer::optimize_subframe_impl(
         const int64_t max_sum_abs_qc =
             (std::is_same_v<SampleT, int32_t> && eff_bps >= 1 && eff_bps <= 31)
                 ? (int64_t)(INT32_MAX >> (eff_bps - 1)) : 0;
-        const uint32_t hdr_fixed = 8u + (wasted ? (uint32_t)(1 + wasted) : 0u) + 4u + 5u;
+        const uint32_t hdr_fixed = 8u + (uint32_t)wasted + 4u + 5u;
 
         // Winner tracked as a bare description rather than a filled-in
         // SubframeParams; see the cost-only call below. Seeded from the best

@@ -98,6 +98,16 @@ struct Config {
     ParallelFor parallel_for;
 
     /**
+     * @brief Prices the exhaustive sweep's candidates in bulk, for instance on a GPU.
+     *
+     * Used only where every candidate is priced at every precision (@ref exhaustive
+     * with @ref max_candidates and @ref precision_rungs at 0). It has to give exactly
+     * the costs flacoutcpp computes, so the output is the same with or without it.
+     * Empty (the default) prices them on the CPU.
+     */
+    BatchPricer batch_pricer;
+
+    /**
      * @brief Exact-search mode: price every block-partitioning choice exactly.
      *
      * When true, every (position, block size) pair in the partitioning DP is

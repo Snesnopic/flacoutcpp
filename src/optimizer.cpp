@@ -1891,14 +1891,14 @@ uint32_t Optimizer::calculate_rice_cost(
                 // Smallest width whose sign bit clears max_abs: 2 + floor(log2)
                 // for nonzero values, 1 for zero — same result the old
                 // increment loop produced, in one bit-scan.
+                // Never 0, which the format allows for a partition of zeros:
+                // libFLAC before 1.4.0 can't decode it.
 #if defined(_MSC_VER) && !defined(__clang__)
                 unsigned long hi;
                 int escape_bps = _BitScanReverse(&hi, max_abs) ? (int)hi + 2 : 1;
 #else
                 int escape_bps = max_abs ? 33 - __builtin_clz(max_abs) : 1;
 #endif
-                // a width of 0 codes a partition of zeros in the escape's 5 bits alone
-                if (or_arr[p] == 0) escape_bps = 0;
 
                 uint64_t escape_bits = 5ull + (uint64_t)escape_bps * n;
                 if (escape_bits < best0_bits) {

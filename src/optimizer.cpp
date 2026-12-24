@@ -6,6 +6,13 @@
 #include <unordered_map>
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
+#if defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#define FLACOUT_HAVE_SSE2 1
+#include "sse2_kernels.hpp"
+#endif
+#endif
+#ifndef FLACOUT_HAVE_SSE2
+#define FLACOUT_HAVE_SSE2 0
 #endif
 #include <atomic>
 #include <cassert>
@@ -23,6 +30,7 @@
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace flacoutcpp {
@@ -1295,9 +1303,9 @@ void Optimizer::compute_lpc_coefficients(const double* autoc, float* out, int or
 
 // Four-lane unsigned vector for the Rice sum accumulators. GCC/clang lower the
 // generic vector extension to whatever the target has (NEON usra, SSE2
-// psrld+paddd); MSVC has no equivalent, so it takes the scalar array instead.
-// Both spellings compute identical sums — this only changes instruction
-// selection, never results.
+// psrld+paddd); MSVC has no equivalent, so it gets SSE2 intrinsics on x86 and
+// the scalar array elsewhere. Every spelling computes identical sums — this
+// only changes instruction selection, never results.
 #if defined(__clang__) || defined(__GNUC__)
 #  define FLACOUT_HAVE_VECEXT 1
 typedef uint32_t u32x4 __attribute__((vector_size(16)));
@@ -1313,6 +1321,46 @@ static inline u32x4 hadd_pairs(u32x4 a, u32x4 b) {
     return __builtin_shuffle(a, b, (u32x4){0, 2, 4, 6})
          + __builtin_shuffle(a, b, (u32x4){1, 3, 5, 7});
 #endif
+}
+#elif FLACOUT_HAVE_SSE2
+#  define FLACOUT_HAVE_VECEXT 1
+struct u32x4 {
+    __m128i v = _mm_setzero_si128();
+    u32x4& operator+=(u32x4 o) { v = _mm_add_epi32(v, o.v); return *this; }
+    u32x4& operator|=(u32x4 o) { v = _mm_or_si128(v, o.v); return *this; }
+    // the four sums as 64-bit integers, plus tail[0..3]
+    void store_sums(uint64_t* out, const uint32_t* tail) const {
+        const __m128i zero = _mm_setzero_si128();
+        const __m128i t = _mm_loadu_si128(reinterpret_cast<const __m128i*>(tail));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out),
+                         _mm_add_epi64(_mm_unpacklo_epi32(v, zero), _mm_unpacklo_epi32(t, zero)));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 2),
+                         _mm_add_epi64(_mm_unpackhi_epi32(v, zero), _mm_unpackhi_epi32(t, zero)));
+    }
+    uint32_t operator[](int lane) const {
+        alignas(16) uint32_t lanes[4];
+        _mm_store_si128(reinterpret_cast<__m128i*>(lanes), v);
+        return lanes[lane];
+    }
+};
+
+static inline u32x4 hadd_pairs(u32x4 a, u32x4 b) {
+    const __m128 x = _mm_castsi128_ps(a.v), y = _mm_castsi128_ps(b.v);
+    return { _mm_add_epi32(_mm_castps_si128(_mm_shuffle_ps(x, y, _MM_SHUFFLE(2, 0, 2, 0))),
+                           _mm_castps_si128(_mm_shuffle_ps(x, y, _MM_SHUFFLE(3, 1, 3, 1)))) };
+}
+
+// zigzag() of four residuals
+static __forceinline u32x4 zigzag4(const int32_t* r) {
+    const __m128i x = _mm_loadu_si128(reinterpret_cast<const __m128i*>(r));
+    return { _mm_xor_si128(_mm_slli_epi32(x, 1), _mm_srai_epi32(x, 31)) };
+}
+
+// acc[k] += u >> k for each k. MSVC doesn't unroll the plain loop; shifting u
+// one bit further each time keeps it in one register.
+template <int... K>
+static __forceinline void add_shifts(u32x4* acc, u32x4 u, std::integer_sequence<int, K...>) {
+    ((acc[K] += u, u.v = _mm_srli_epi32(u.v, 1)), ...);
 }
 #else
 #  define FLACOUT_HAVE_VECEXT 0
@@ -1420,6 +1468,14 @@ static inline bool lpc_residual_blocked(
     int64_t* pred_out, uint32_t& out_i)
 {
     uint32_t i = (uint32_t)ord;
+#if FLACOUT_HAVE_SSE2
+    if constexpr (!CheckRange && std::is_same_v<SampleT, int32_t>) {
+        out_i = std::is_same_v<Acc, int32_t>
+            ? sse2::residuals32(shifted, i, bsize, qc, ord, shift, pred_out, residuals)
+            : sse2::residuals64(shifted, i, bsize, qc, ord, shift, pred_out, residuals);
+        return true;
+    }
+#endif
     for (; i + BLOCK <= bsize; i += BLOCK) {
         Acc acc[BLOCK] = {};
         for (int j = 0; j < ord; ++j) {
@@ -1517,6 +1573,10 @@ static bool update_lpc_residuals_delta_impl(
     constexpr uint32_t BLOCK = 32;
 
     uint32_t i = (uint32_t)ord;
+#if FLACOUT_HAVE_SSE2
+    if constexpr (!CheckRange)
+        i = sse2::update_residuals(shifted, i, bsize, tap_off, tap_sign, nnz, shift, pred, residuals);
+#endif
     for (; i + BLOCK <= bsize; i += BLOCK) {
         int32_t corr[BLOCK] = {};
         for (int t = 0; t < nnz; ++t) {
@@ -1657,6 +1717,11 @@ uint32_t Optimizer::calculate_rice_cost(
             u32x4 orv = {};
             uint32_t i = first;
             for (; i + 4 <= end; i += 4) {
+#  if FLACOUT_HAVE_SSE2
+                const u32x4 u = zigzag4(residuals + i);
+                orv |= u;
+                add_shifts(acc, u, std::make_integer_sequence<int, NUM_K>());
+#  else
                 const u32x4 u = { zigzag(residuals[i]),     zigzag(residuals[i + 1]),
                                   zigzag(residuals[i + 2]), zigzag(residuals[i + 3]) };
                 orv |= u;
@@ -1666,6 +1731,7 @@ uint32_t Optimizer::calculate_rice_cost(
 #    pragma GCC unroll 15
 #  endif
                 for (int k = 0; k < NUM_K; ++k) acc[k] += u >> k;
+#  endif
             }
             uint32_t tail[16] = {};
             uint32_t or_tail = 0;
@@ -1682,8 +1748,14 @@ uint32_t Optimizer::calculate_rice_cost(
                     // r = [sum(acc[k]), sum(acc[k+1]), sum(acc[k+2]), sum(acc[k+3])]
                     const u32x4 r = hadd_pairs(hadd_pairs(acc[k],     acc[k + 1]),
                                                hadd_pairs(acc[k + 2], acc[k + 3]));
+#  if FLACOUT_HAVE_SSE2
+                    uint64_t wide[4];
+                    r.store_sums(wide, tail + k);
+                    std::memcpy(s + k, wide, sizeof(uint64_t) * std::min(4, NUM_K - k));
+#  else
                     for (int j = 0; j < 4 && k + j < NUM_K; ++j)
                         s[k + j] = (uint64_t)r[j] + tail[k + j];
+#  endif
                 }
             } else {
                 INSTR(g_instr.rice_chunk_slow.fetch_add(1, std::memory_order_relaxed));
@@ -1710,6 +1782,11 @@ uint32_t Optimizer::calculate_rice_cost(
             u32x4 acc[NUM_K] = {};
             u32x4 orv = {};
             for (; i + 4 <= stop; i += 4) {
+#  if FLACOUT_HAVE_SSE2
+                const u32x4 u = zigzag4(residuals + i);
+                orv |= u;
+                add_shifts(acc, u, std::make_integer_sequence<int, NUM_K>());
+#  else
                 const u32x4 u = { zigzag(residuals[i]),     zigzag(residuals[i + 1]),
                                   zigzag(residuals[i + 2]), zigzag(residuals[i + 3]) };
                 orv |= u;
@@ -1721,6 +1798,7 @@ uint32_t Optimizer::calculate_rice_cost(
 #    pragma GCC unroll 15
 #  endif
                 for (int k = 0; k < NUM_K; ++k) acc[k] += u >> k;
+#  endif
             }
             uint32_t tail[NUM_K] = {};
             for (; i < stop; ++i) {
@@ -1789,6 +1867,11 @@ uint32_t Optimizer::calculate_rice_cost(
             u32x4 orv2 = {};
             uint32_t i = first;
             for (; i + 4 <= end; i += 4) {
+#  if FLACOUT_HAVE_SSE2
+                const u32x4 v = { _mm_srli_epi32(zigzag4(residuals + i).v, 15) };
+                orv2 |= v;
+                add_shifts(acc2, v, std::make_integer_sequence<int, NUM_K2>());
+#  else
                 const u32x4 v = { zigzag(residuals[i])     >> 15,
                                   zigzag(residuals[i + 1]) >> 15,
                                   zigzag(residuals[i + 2]) >> 15,
@@ -1800,6 +1883,7 @@ uint32_t Optimizer::calculate_rice_cost(
 #    pragma GCC unroll 16
 #  endif
                 for (int k = 0; k < NUM_K2; ++k) acc2[k] += v >> k;
+#  endif
             }
             uint32_t tail2[NUM_K2] = {};
             uint32_t or_tail2 = 0;
@@ -1942,8 +2026,12 @@ uint32_t Optimizer::calculate_rice_cost(
             uint32_t left = 2 * p, right = 2 * p + 1;
             n_res[p]       = n_res[left] + n_res[right];
             or_arr[p]      = or_arr[left] | or_arr[right];
+#if FLACOUT_HAVE_SSE2
+            sse2::add_rows(sums[p], sums[left], sums[right], NUM_K);
+#else
             for (int k = 0; k < NUM_K; ++k)
                 sums[p][k] = sums[left][k] + sums[right][k];
+#endif
             if (any_high)
                 for (int k = 0; k < NUM_K2; ++k)
                     sums2[p][k] = sums2[left][k] + sums2[right][k];

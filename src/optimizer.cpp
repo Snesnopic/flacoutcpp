@@ -1,14 +1,13 @@
 #include "optimizer.hpp"
 #include "frame_writer.hpp"
 #include "messages.hpp"
+#include "simd_kernels.hpp"
 #include <algorithm>
 #include <array>
-#include <unordered_map>
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
 #if defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 #define FLACOUT_HAVE_SSE2 1
-#include "sse2_kernels.hpp"
 #endif
 #endif
 #ifndef FLACOUT_HAVE_SSE2
@@ -1444,6 +1443,67 @@ static void autocorrelation(
 }
 
 // rfc 9639 forbids -2^31 as a residual
+
+// ---- Vector kernels (simd_kernels.hpp) ----
+#if FLACOUT_SIMD_X86
+static bool cpu_has_avx2() {
+#if defined(_MSC_VER) && !defined(__clang__)
+    int r[4];
+    __cpuid(r, 0);
+    if (r[0] < 7) return false;
+    __cpuid(r, 1);
+    // the system has to save the wide registers too
+    if (!(r[2] & (1 << 27)) || (_xgetbv(0) & 6) != 6) return false;
+    __cpuidex(r, 7, 0);
+    return (r[1] & (1 << 5)) != 0;
+#else
+    return __builtin_cpu_supports("avx2");
+#endif
+}
+#endif
+
+static const simd::Kernels& kernels() {
+    static const simd::Kernels chosen = []() -> simd::Kernels {
+#if FLACOUT_SIMD_X86
+        if (const simd::Kernels* avx2 = simd::avx2_kernels(); avx2 && cpu_has_avx2()) return *avx2;
+        return {simd::rice_bits<simd::Sse2>, simd::full_residuals<simd::Sse2>, simd::delta_residuals<simd::Sse2>};
+#elif defined(__clang__) || defined(__GNUC__)
+        // the compiler makes good code out of the residual loops below there
+        return {simd::rice_bits<simd::Generic4>, nullptr, nullptr};
+#else
+        return {nullptr, nullptr, nullptr};
+#endif
+    }();
+    return chosen;
+}
+
+// The samples as simd::Samples16 wants them, for the kernels that read them so.
+class SplitSamples {
+public:
+    template <typename SampleT>
+    SplitSamples(const SampleT* samples, uint32_t bsize) {
+        if constexpr (std::is_same_v<SampleT, int32_t>) {
+            if (!kernels().full) return;
+            uint32_t all = 0;
+            for (uint32_t i = 0; i < bsize; ++i) all |= (uint32_t)(samples[i] ^ (samples[i] >> 31));
+            if (all >> 30) return;
+            const bool whole = (all >> 15) == 0;
+            m_low.resize(bsize + 1);
+            if (!whole) m_high.resize(bsize + 1);
+            for (uint32_t i = 0; i < bsize; ++i) {
+                m_low[i + 1] = (int16_t)(whole ? samples[i] : samples[i] & 0x7FFF);
+                if (!whole) m_high[i + 1] = (int16_t)(samples[i] >> 15);
+            }
+            m_view = { m_low.data() + 1, whole ? nullptr : m_high.data() + 1 };
+        }
+    }
+    const simd::Samples16* get() const { return m_view.low ? &m_view : nullptr; }
+
+private:
+    std::vector<int16_t> m_low, m_high;
+    simd::Samples16      m_view;
+};
+
 static inline bool residual_in_range(int64_t r) {
     return r > std::numeric_limits<int32_t>::min()
         && r <= std::numeric_limits<int32_t>::max();
@@ -1465,17 +1525,10 @@ template <typename SampleT, typename Acc, uint32_t BLOCK, bool CheckRange>
 static inline bool lpc_residual_blocked(
     const SampleT* shifted, uint32_t bsize,
     const int32_t* qc, int ord, int shift, int32_t* residuals,
-    int64_t* pred_out, uint32_t& out_i)
+    int32_t* fraction, uint32_t& out_i)
 {
     uint32_t i = (uint32_t)ord;
-#if FLACOUT_HAVE_SSE2
-    if constexpr (!CheckRange && std::is_same_v<SampleT, int32_t>) {
-        out_i = std::is_same_v<Acc, int32_t>
-            ? sse2::residuals32(shifted, i, bsize, qc, ord, shift, pred_out, residuals)
-            : sse2::residuals64(shifted, i, bsize, qc, ord, shift, pred_out, residuals);
-        return true;
-    }
-#endif
+    const Acc mask = ((Acc)1 << shift) - 1;
     for (; i + BLOCK <= bsize; i += BLOCK) {
         Acc acc[BLOCK] = {};
         for (int j = 0; j < ord; ++j) {
@@ -1489,8 +1542,8 @@ static inline bool lpc_residual_blocked(
 #endif
             for (uint32_t k = 0; k < BLOCK; ++k) acc[k] += c * (Acc)src[k];
         }
-        if (pred_out)
-            for (uint32_t k = 0; k < BLOCK; ++k) pred_out[i + k] = acc[k];
+        if (fraction)
+            for (uint32_t k = 0; k < BLOCK; ++k) fraction[i + k] = (int32_t)(acc[k] & mask);
         if constexpr (CheckRange) {
             for (uint32_t k = 0; k < BLOCK; ++k) {
                 const int64_t r = (int64_t)shifted[i + k] - ((int64_t)acc[k] >> shift);
@@ -1506,11 +1559,14 @@ static inline bool lpc_residual_blocked(
     return true;
 }
 
+// `fraction`, when given, receives the bits of each prediction that the shift drops: together with the residual they
+// are the whole prediction, which is what update_lpc_residuals_delta starts from.
 template <typename SampleT>
 static bool compute_lpc_residuals(
     const SampleT* shifted, uint32_t bsize, uint32_t eff_bps,
     const int32_t* qc, int ord, int shift, int32_t* residuals,
-    int64_t* pred_out = nullptr, int64_t max_sum_abs_qc = 0)
+    int32_t* fraction = nullptr, int64_t max_sum_abs_qc = 0,
+    const simd::Samples16* split = nullptr)
 {
     assert(ord >= 1);
 
@@ -1524,16 +1580,26 @@ static bool compute_lpc_residuals(
                      && max_sum_abs_qc > 0 && sum_abs_qc <= max_sum_abs_qc;
 
     uint32_t i = (uint32_t)ord;
-    bool ok;
-    if (check_range) {
+    bool ok = false;
+    // 16-bit products of 15-bit coefficients whose sums fit an int32
+    if constexpr (std::is_same_v<SampleT, int32_t>) {
+        if (split && !check_range && sum_abs_qc <= 65535 && shift >= 0 && shift <= 15 &&
+            std::all_of(qc, qc + ord, [](int32_t q) { return q >= -32768 && q <= 32767; })) {
+            i  = kernels().full(*split, shifted, i, bsize, qc, ord, shift, residuals, fraction);
+            ok = true;
+        }
+    }
+    if (ok) {
+        // done above
+    } else if (check_range) {
         ok = lpc_residual_blocked<SampleT, int64_t, BLOCK, true>(
-            shifted, bsize, qc, ord, shift, residuals, pred_out, i);
+            shifted, bsize, qc, ord, shift, residuals, fraction, i);
     } else if (narrow) {
         ok = lpc_residual_blocked<SampleT, int32_t, BLOCK, false>(
-            shifted, bsize, qc, ord, shift, residuals, pred_out, i);
+            shifted, bsize, qc, ord, shift, residuals, fraction, i);
     } else {
         ok = lpc_residual_blocked<SampleT, int64_t, BLOCK, false>(
-            shifted, bsize, qc, ord, shift, residuals, pred_out, i);
+            shifted, bsize, qc, ord, shift, residuals, fraction, i);
     }
     if (!ok) return false;
 
@@ -1542,7 +1608,7 @@ static bool compute_lpc_residuals(
         int64_t p = 0;
         for (int j = 0; j < ord; ++j)
             p += (int64_t)qc[j] * (int64_t)shifted[i - 1 - j];
-        if (pred_out) pred_out[i] = p;
+        if (fraction) fraction[i] = (int32_t)(p & (((int64_t)1 << shift) - 1));
         const int64_t r = (int64_t)shifted[i] - (p >> shift);
         if (check_range && !residual_in_range(r)) return false;
         residuals[i] = (int32_t)r;
@@ -1558,11 +1624,15 @@ static bool compute_lpc_residuals(
     return true;
 }
 
+// Every coefficient became 2q + d and the shift grew by one, to `shift`. With the old prediction written as
+// Q * 2^(shift-1) + f, the new one is (2Q * 2^(shift-1) + 2f + c), c being what d adds, so shifted down it is
+// Q + ((2f + c) >> shift): the residual moves by the last term, and its low bits are the new f. The int32 sums need
+// no more than |c| < 2^31 - 2^16.
 template <bool CheckRange>
 static bool update_lpc_residuals_delta_impl(
     const int32_t* shifted, uint32_t bsize,
     const int32_t* d, int ord, int shift,
-    int64_t* pred, int32_t* residuals)
+    int32_t* fraction, int32_t* residuals)
 {
     int     tap_off [32];
     int32_t tap_sign[32];
@@ -1573,10 +1643,10 @@ static bool update_lpc_residuals_delta_impl(
     constexpr uint32_t BLOCK = 32;
 
     uint32_t i = (uint32_t)ord;
-#if FLACOUT_HAVE_SSE2
+    const int32_t mask = (int32_t)(((int64_t)1 << shift) - 1);
     if constexpr (!CheckRange)
-        i = sse2::update_residuals(shifted, i, bsize, tap_off, tap_sign, nnz, shift, pred, residuals);
-#endif
+        if (kernels().delta)
+            i = kernels().delta(shifted, i, bsize, tap_off, tap_sign, nnz, shift, residuals, fraction);
     for (; i + BLOCK <= bsize; i += BLOCK) {
         int32_t corr[BLOCK] = {};
         for (int t = 0; t < nnz; ++t) {
@@ -1590,24 +1660,24 @@ static bool update_lpc_residuals_delta_impl(
             for (uint32_t k = 0; k < BLOCK; ++k) corr[k] += c * src[k];
         }
         for (uint32_t k = 0; k < BLOCK; ++k) {
-            const int64_t p = 2 * pred[i + k] + (int64_t)corr[k];
-            pred[i + k] = p;
+            const int32_t x = 2 * fraction[i + k] + corr[k];
+            fraction[i + k] = x & mask;
             if constexpr (CheckRange) {
-                const int64_t r = (int64_t)shifted[i + k] - (p >> shift);
+                const int64_t r = (int64_t)residuals[i + k] - (x >> shift);
                 if (!residual_in_range(r)) return false;
                 residuals[i + k] = (int32_t)r;
             } else {
-                residuals[i + k] = shifted[i + k] - (int32_t)(p >> shift);
+                residuals[i + k] -= x >> shift;
             }
         }
     }
 
     for (; i < bsize; ++i) {
-        int64_t p = 2 * pred[i];
+        int64_t x = 2 * (int64_t)fraction[i];
         for (int t = 0; t < nnz; ++t)
-            p += (int64_t)tap_sign[t] * (int64_t)shifted[i - 1 - tap_off[t]];
-        pred[i] = p;
-        const int64_t r = (int64_t)shifted[i] - (p >> shift);
+            x += (int64_t)tap_sign[t] * (int64_t)shifted[i - 1 - tap_off[t]];
+        fraction[i] = (int32_t)(x & mask);
+        const int64_t r = (int64_t)residuals[i] - (x >> shift);
         if constexpr (CheckRange) {
             if (!residual_in_range(r)) return false;
         }
@@ -1619,19 +1689,19 @@ static bool update_lpc_residuals_delta_impl(
 static bool update_lpc_residuals_delta(
     const int32_t* shifted, uint32_t bsize, uint32_t eff_bps,
     const int32_t* qc, const int32_t* d, int ord, int shift,
-    int64_t* pred, int32_t* residuals)
+    int32_t* fraction, int32_t* residuals)
 {
     int64_t sum_abs_qc = 0;
     for (int j = 0; j < ord; ++j) sum_abs_qc += std::abs((int64_t)qc[j]);
     if (lpc_residual_may_overflow(eff_bps, sum_abs_qc, shift))
-        return update_lpc_residuals_delta_impl<true>(shifted, bsize, d, ord, shift, pred, residuals);
-    return update_lpc_residuals_delta_impl<false>(shifted, bsize, d, ord, shift, pred, residuals);
+        return update_lpc_residuals_delta_impl<true>(shifted, bsize, d, ord, shift, fraction, residuals);
+    return update_lpc_residuals_delta_impl<false>(shifted, bsize, d, ord, shift, fraction, residuals);
 }
 
 // sum(u_i >> k) is additive over disjoint ranges, so sums are computed once at the finest partition order and folded upward instead of rescanning per order.
 uint32_t Optimizer::calculate_rice_cost(
     const int32_t* residuals, uint32_t block_size,
-    uint32_t order, SubframeParams* out_params)
+    uint32_t order, SubframeParams* out_params, simd::RiceWindow* window)
 {
     static constexpr int NUM_K = 15;
     static constexpr int MAX_PARTS = 256; // 1 << 8
@@ -1648,6 +1718,12 @@ uint32_t Optimizer::calculate_rice_cost(
         if (block_size % (1u << p) != 0) break;
         if ((block_size >> p) < order) break;
         max_p_order = p;
+    }
+
+    // The cost alone, from the few parameters that matter; what the kernel turns down goes on below.
+    if (!out_params && window && kernels().rice) {
+        uint32_t bits;
+        if (kernels().rice(residuals, block_size, order, max_p_order, *window, &bits)) return bits;
     }
 
     uint32_t num_parts = 1u << max_p_order;
@@ -2026,12 +2102,8 @@ uint32_t Optimizer::calculate_rice_cost(
             uint32_t left = 2 * p, right = 2 * p + 1;
             n_res[p]       = n_res[left] + n_res[right];
             or_arr[p]      = or_arr[left] | or_arr[right];
-#if FLACOUT_HAVE_SSE2
-            sse2::add_rows(sums[p], sums[left], sums[right], NUM_K);
-#else
             for (int k = 0; k < NUM_K; ++k)
                 sums[p][k] = sums[left][k] + sums[right][k];
-#endif
             if (any_high)
                 for (int k = 0; k < NUM_K2; ++k)
                     sums2[p][k] = sums2[left][k] + sums2[right][k];
@@ -2055,12 +2127,14 @@ void Optimizer::price_candidates(const int32_t* shifted, uint32_t bsize, int64_t
                                  uint32_t* rice_out)
 {
     std::vector<int32_t> residuals(bsize);
+    const SplitSamples split(shifted, bsize);
+    simd::RiceWindow window;
     for (std::size_t i = 0; i < count; ++i) {
         const PricingCandidate& c = candidates[i];
         // these residuals fit an int32, so a sample width of 1 skips the range check
         compute_lpc_residuals(shifted, bsize, 1, c.qc, c.order, c.shift, residuals.data(), nullptr,
-                              max_sum_abs_qc);
-        rice_out[i] = calculate_rice_cost(residuals.data(), bsize, (uint32_t)c.order, nullptr);
+                              max_sum_abs_qc, split.get());
+        rice_out[i] = calculate_rice_cost(residuals.data(), bsize, (uint32_t)c.order, nullptr, &window);
     }
 }
 
@@ -2314,12 +2388,14 @@ SubframeParams Optimizer::optimize_subframe_impl(
     if (bsize >= 2) {
         std::vector<double> windowed(bsize);
         std::vector<int32_t> residuals(bsize);
-        std::vector<int64_t> pred(bsize); // unshifted predictions, for the precision-ladder delta
+        std::vector<int32_t> fraction(bsize); // the predictions' dropped bits, for the precision-ladder delta
         float all_lpc[32][32]; // all_lpc[order-1][coeff]
 
         // hoisted: samples[i] >> wasted was re-read for every window/order/precision combo below
         std::vector<SampleT> shifted(bsize);
         for (uint32_t i = 0; i < bsize; ++i) shifted[i] = samples[i] >> wasted;
+        const SplitSamples split(shifted.data(), bsize);
+        simd::RiceWindow rice_window;
 
         // precision set is constant for the whole subframe; build once
         std::vector<int> precisions;
@@ -2334,17 +2410,42 @@ SubframeParams Optimizer::optimize_subframe_impl(
         // vectors): 4.2% of 6656 candidates at bsize 1024, 8.4% at 4096, none
         // of them adjacent, so a backward peek finds none of it.
         //
-        // Keyed by a hash into an arena of coefficients so a hit costs one
-        // lookup and one memcmp against ~100k multiply-accumulates avoided.
+        // Keyed by a hash, in an open table over an arena of coefficients, so a
+        // hit costs one lookup and one memcmp against ~100k multiply-accumulates avoided.
         // Only worth it on the full sweep. Duplicates are cross-window, so a
         // ranked search evaluating a handful of (window, order) pairs almost
         // never hits one and just pays the hash: measured -2% at -c 8 against
         // +4 to +16% at -c 0.
         const bool use_memo = (max_candidates == 0);
-        struct MemoEnt { int ord, shift; uint32_t qoff; uint32_t rice; };
+        struct MemoEnt { uint64_t hash; int ord, shift; uint32_t qoff; uint32_t rice; };
         std::vector<MemoEnt>  memo;
         std::vector<int32_t>  memo_qc;
-        std::unordered_map<uint64_t, std::vector<uint32_t>> memo_ix;
+        std::vector<uint32_t> memo_slots; // 1 + the entry's index, 0 when free
+        if (use_memo) {
+            // never more than half full
+            const size_t most = windows.size() * 32 * precisions.size();
+            size_t slots = 64;
+            while (slots < 2 * most) slots *= 2;
+            memo_slots.resize(slots);
+            memo.reserve(most);
+            memo_qc.reserve(most * 17);
+        }
+        const auto memo_find = [&](uint64_t hash, int ord, int shift, const int32_t* qc) -> const MemoEnt* {
+            for (size_t at = hash ^ (hash >> 32);; ++at) {
+                const uint32_t slot = memo_slots[at & (memo_slots.size() - 1)];
+                if (slot == 0) return nullptr;
+                const MemoEnt& e = memo[slot - 1];
+                if (e.hash == hash && e.ord == ord && e.shift == shift &&
+                    std::memcmp(&memo_qc[e.qoff], qc, (size_t)ord * sizeof(int32_t)) == 0) return &e;
+            }
+        };
+        const auto memo_add = [&](uint64_t hash, int ord, int shift, const int32_t* qc, uint32_t rice) {
+            size_t at = hash ^ (hash >> 32);
+            while (memo_slots[at & (memo_slots.size() - 1)] != 0) ++at;
+            memo.push_back({ hash, ord, shift, (uint32_t)memo_qc.size(), rice });
+            memo_qc.insert(memo_qc.end(), qc, qc + ord);
+            memo_slots[at & (memo_slots.size() - 1)] = (uint32_t)memo.size();
+        };
 
         // narrow-accumulator bound for compute_lpc_residuals
         const int64_t max_sum_abs_qc =
@@ -2391,20 +2492,20 @@ SubframeParams Optimizer::optimize_subframe_impl(
             const int log2cmax = lpc_log2cmax(lpc, ord);
 
             // Precision-ladder delta state: prev_qc/prev_shift describe the
-            // coefficients pred[] currently holds the dot products of.
+            // coefficients residuals[] and fraction[] currently come from.
             // The int32 correction accumulator needs every partial sum within
             // sum|d| * max|sample| < 2^31, with |sample| <= 2^(eff_bps-1) —
             // checked per step below once sum|d| is known.
+            // What's left of the last step's fraction, under 2^16, comes on top.
             const int64_t max_sum_abs_d =
                 (std::is_same_v<SampleT, int32_t> && eff_bps >= 1 && eff_bps <= 31)
-                    ? (int64_t)(INT32_MAX >> (eff_bps - 1)) : 0;
-            // pred[] exists only to seed the ladder delta, and the delta needs
-            // two adjacent rungs. At -L 1 -- the default effort level, and the
-            // recommended companion to -e -- exactly one rung is ever encoded,
-            // so every candidate was writing a whole block of int64 predictions
-            // that nothing could ever read. Skip the store entirely there.
-            int64_t* const pred_ptr =
-                (precision_rungs == 1) ? nullptr : pred.data();
+                    ? (int64_t)((INT32_MAX - 65536) >> (eff_bps - 1)) : 0;
+            // fraction[] exists only to seed the ladder delta, and the delta
+            // needs two adjacent rungs. At -L 1 -- the default effort level,
+            // and the recommended companion to -e -- exactly one rung is ever
+            // encoded, so nothing could ever read it. Skip the store there.
+            int32_t* const fraction_ptr =
+                (precision_rungs == 1) ? nullptr : fraction.data();
             bool       have_pred = false;
             int        prev_shift = 0;
             int32_t    prev_qc[32];
@@ -2526,41 +2627,30 @@ SubframeParams Optimizer::optimize_subframe_impl(
 
 
                 // Have we already priced this exact predictor?
-                bool memo_hit = false;
                 uint64_t mh = 0;
                 if (use_memo) {
                     mh = 1469598103934665603ull ^ (uint64_t)ord;
                     mh = mh * 1099511628211ull ^ (uint64_t)(uint32_t)shift;
                     for (int j = 0; j < ord; ++j)
                         mh = (mh ^ (uint64_t)(uint32_t)qc[j]) * 1099511628211ull;
-                    auto it = memo_ix.find(mh);
-                    if (it != memo_ix.end()) {
-                        for (uint32_t mi : it->second) {
-                            const MemoEnt& e = memo[mi];
-                            if (e.ord != ord || e.shift != shift) continue;
-                            if (std::memcmp(&memo_qc[e.qoff], qc,
-                                            (size_t)ord * sizeof(int32_t)) != 0) continue;
-                            if (e.rice != std::numeric_limits<uint32_t>::max()) {
-                                const uint32_t cost2 = hdr + 6u + e.rice;
-                                if (cost2 < cand_best) cand_best = cost2;
-                                if (cost2 < best_lpc_cost) {
-                                    best_lpc_cost = cost2;
-                                    bl_ord = ord; bl_prec = prec; bl_shift = shift;
-                                    std::memcpy(bl_qc, qc, (size_t)ord * sizeof(int32_t));
-                                    INSTR(instr_best_win = (int)wt);
-                                }
+                    if (const MemoEnt* e = memo_find(mh, ord, shift, qc)) {
+                        if (e->rice != std::numeric_limits<uint32_t>::max()) {
+                            const uint32_t cost2 = hdr + 6u + e->rice;
+                            if (cost2 < cand_best) cand_best = cost2;
+                            if (cost2 < best_lpc_cost) {
+                                best_lpc_cost = cost2;
+                                bl_ord = ord; bl_prec = prec; bl_shift = shift;
+                                std::memcpy(bl_qc, qc, (size_t)ord * sizeof(int32_t));
+                                INSTR(instr_best_win = (int)wt);
                             }
-                            memo_hit = true;
-                            break;
                         }
+                        continue;
                     }
                 }
-                if (memo_hit) continue;
 
                 INSTR(g_instr.residual_calls.fetch_add(1, std::memory_order_relaxed));
 
-                // One ladder step up from the coefficients pred[] was built
-                // for: apply the small integer correction d[j] = qc[j] -
+                // One ladder step up from the coefficients of the last residuals: apply the small integer correction d[j] = qc[j] -
                 // 2*prev_qc[j] instead of recomputing. With error feedback in
                 // the quantizer the per-tap errors can exceed half an LSB, so
                 // d[j] lands in a small range around zero rather than strictly
@@ -2581,7 +2671,7 @@ SubframeParams Optimizer::optimize_subframe_impl(
                             INSTR(g_instr.residual_delta.fetch_add(1, std::memory_order_relaxed));
                             resid_ok = update_lpc_residuals_delta(
                                 shifted.data(), bsize, eff_bps, qc, d, ord,
-                                shift, pred.data(), residuals.data());
+                                shift, fraction.data(), residuals.data());
                             delta_done = true;
                         }
                     }
@@ -2590,22 +2680,16 @@ SubframeParams Optimizer::optimize_subframe_impl(
                     INSTR(g_instr.residual_macs.fetch_add((uint64_t)(bsize - ord) * ord, std::memory_order_relaxed));
                     resid_ok = compute_lpc_residuals(
                         shifted.data(), bsize, eff_bps, qc, ord, shift,
-                        residuals.data(), pred_ptr, max_sum_abs_qc);
+                        residuals.data(), fraction_ptr, max_sum_abs_qc, split.get());
                 }
                 if (!resid_ok) {
                     have_pred = false;
-                    if (use_memo) {
-                        MemoEnt e{ord, shift, (uint32_t)memo_qc.size(),
-                                  std::numeric_limits<uint32_t>::max()};
-                        memo_qc.insert(memo_qc.end(), qc, qc + ord);
-                        memo_ix[mh].push_back((uint32_t)memo.size());
-                        memo.push_back(e);
-                    }
+                    if (use_memo) memo_add(mh, ord, shift, qc, std::numeric_limits<uint32_t>::max());
                     continue;
                 }
                 std::memcpy(prev_qc, qc, (size_t)ord * sizeof(int32_t));
                 prev_shift = shift;
-                have_pred  = (pred_ptr != nullptr);
+                have_pred  = (fraction_ptr != nullptr);
 
                 // Cost only — no out-params. Filling in a SubframeParams
                 // here would zero and populate ~1.3 KB (rice_k[256] alone is
@@ -2613,7 +2697,7 @@ SubframeParams Optimizer::optimize_subframe_impl(
                 // discarded. Only the winner's identity is kept; its
                 // parameters are reconstructed once, after the search.
                 uint32_t rice = calculate_rice_cost(residuals.data(), bsize,
-                                                    (uint32_t)ord, nullptr);
+                                                    (uint32_t)ord, nullptr, &rice_window);
                 // +6: residual block header (2-bit coding method + 4-bit
                 // partition order), see estimate_subframe_cost for detail.
                 const uint32_t cost = hdr + 6u + rice;
@@ -2656,12 +2740,7 @@ SubframeParams Optimizer::optimize_subframe_impl(
                         window_energy(wt, bsize), ac[0], sd2, drd1, drd4);
                 }
 #endif
-                if (use_memo) {
-                    MemoEnt e{ord, shift, (uint32_t)memo_qc.size(), rice};
-                    memo_qc.insert(memo_qc.end(), qc, qc + ord);
-                    memo_ix[mh].push_back((uint32_t)memo.size());
-                    memo.push_back(e);
-                }
+                if (use_memo) memo_add(mh, ord, shift, qc, rice);
 
                 if (cost < cand_best) cand_best = cost;
                 if (cost < best_lpc_cost) {
@@ -2753,7 +2832,8 @@ SubframeParams Optimizer::optimize_subframe_impl(
                             const PricingCandidate& c = unsafe[i];
                             unsafe_rice[i] = compute_lpc_residuals(shifted.data(), bsize, eff_bps, c.qc, c.order,
                                                                    c.shift, residuals.data())
-                                ? calculate_rice_cost(residuals.data(), bsize, (uint32_t)c.order, nullptr)
+                                ? calculate_rice_cost(residuals.data(), bsize, (uint32_t)c.order, nullptr,
+                                                      &rice_window)
                                 : std::numeric_limits<uint32_t>::max();
                         }
                         size_t si = 0, ui = 0;
@@ -3116,11 +3196,11 @@ SubframeParams Optimizer::optimize_subframe_impl(
                         INSTR(g_instr.lattice_evals.fetch_add(1, std::memory_order_relaxed));
                         if (!compute_lpc_residuals(shifted.data(), bsize, eff_bps, try_qc,
                                                    bl_ord, bl_shift, residuals.data(),
-                                                   nullptr, max_sum_abs_qc))
+                                                   nullptr, max_sum_abs_qc, split.get()))
                             continue;
                         const uint32_t cost =
                             hdr + 6u + calculate_rice_cost(residuals.data(), bsize,
-                                                           (uint32_t)bl_ord, nullptr);
+                                                           (uint32_t)bl_ord, nullptr, &rice_window);
 #ifdef FLACOUT_DUMP_LATTICE
                         // Signed cost delta per perturbation. Reading the
                         // *distribution* is the point: all-positive says the
@@ -3167,7 +3247,7 @@ SubframeParams Optimizer::optimize_subframe_impl(
         if (bl_ord > 0) {
             const bool ok = compute_lpc_residuals(
                 shifted.data(), bsize, eff_bps, bl_qc, bl_ord, bl_shift,
-                residuals.data(), nullptr, max_sum_abs_qc);
+                residuals.data(), nullptr, max_sum_abs_qc, split.get());
             assert(ok);
             (void)ok;
             SubframeParams cur{};

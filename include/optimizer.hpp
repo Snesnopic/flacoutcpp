@@ -31,6 +31,8 @@
 
 namespace flacoutcpp {
 
+namespace simd { struct RiceWindow; }
+
 // ---------------------------------------------------------------------------
 /// @defgroup windows Apodization Windows
 /// @{
@@ -477,7 +479,8 @@ private:
 
     static uint32_t calculate_rice_cost(
         const int32_t* residuals, uint32_t block_size,
-        uint32_t order, SubframeParams* out_params);
+        uint32_t order, SubframeParams* out_params,
+        simd::RiceWindow* window = nullptr);
 
     // --- LPC helpers --------------------------------------------------------
     /// Levinson-Durbin recursion for all orders 1..max_order simultaneously.

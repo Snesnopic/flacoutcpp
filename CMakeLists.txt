@@ -48,6 +48,7 @@ add_library(flacout_lib
     src/frame_writer.cpp
     src/flacoutcpp.cpp
     src/messages.cpp
+    src/simd_avx2.cpp
 )
 target_link_libraries(flacout_lib FLAC)
 
@@ -82,6 +83,22 @@ else()
         message(WARNING
             "Compiler does not accept -ffp-contract=off; encoded output may "
             "differ from other builds. See the comment in CMakeLists.txt.")
+    endif()
+endif()
+
+# One file holds the search's loops for AVX2, picked at run time. Without the
+# switch it's empty and the SSE2 ones are used.
+option(FLACOUT_AVX2 "Build the AVX2 loops on x86" ON)
+if(FLACOUT_AVX2)
+    if(MSVC AND NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID MATCHES "ARM")
+        set_source_files_properties(src/simd_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    elseif(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64|i[3-6]86)$"
+           AND NOT CMAKE_OSX_ARCHITECTURES MATCHES "arm64")
+        include(CheckCXXCompilerFlag)
+        check_cxx_compiler_flag("-mavx2" FLACOUT_HAS_MAVX2)
+        if(FLACOUT_HAS_MAVX2)
+            set_source_files_properties(src/simd_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2")
+        endif()
     endif()
 endif()
 

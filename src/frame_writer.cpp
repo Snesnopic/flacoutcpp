@@ -476,8 +476,9 @@ std::vector<uint8_t> FrameWriter::make_streaminfo_block(
     bw.write_bits(34u, 24); // STREAMINFO payload is always 34 bytes
 
     // 34-byte STREAMINFO payload
-    bw.write_bits(min_bs,       16);
-    bw.write_bits(max_bs,       16);
+    // the last block can have fewer than 16 samples, but these fields can't say so
+    bw.write_bits(std::max(min_bs, 16u), 16);
+    bw.write_bits(std::max(max_bs, 16u), 16);
     bw.write_bits(min_frm,      24);
     bw.write_bits(max_frm,      24);
     bw.write_bits(sr,           20);

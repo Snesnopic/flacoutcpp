@@ -7,9 +7,9 @@
 #include <array>
 #include <atomic>
 #include <cassert>
-#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <memory>
@@ -978,10 +978,12 @@ bool Processor::run() {
         return false;
     }
 
-    if (std::rename(tmp_output.c_str(), m_output.c_str()) != 0) {
-        const int err = errno;
+    // std::rename doesn't replace an existing file on Windows
+    std::error_code ec;
+    std::filesystem::rename(tmp_output, m_output, ec);
+    if (ec) {
         m_messages.report(MessageLevel::error, "could not finalize output file: " + m_output
-                          + " (renaming " + tmp_output + ": " + std::strerror(err) + ")");
+                          + " (renaming " + tmp_output + ": " + ec.message() + ")");
         std::remove(tmp_output.c_str());
         return false;
     }

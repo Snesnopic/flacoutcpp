@@ -25,13 +25,11 @@ cmake --build . --config Release
 Usage: flacoutcpp [options] <input.flac> [output.flac]
 Options:
   -e, --exhaustive     Exact search: fully encode every block-size and
-                       stereo-mode choice instead of estimating them,
-                       and offer all windows (extremely slow).
-                       Worth far more than any -E level: 0.6% (24-bit)
-                       to 2.3% (16-bit) on real music, against ~0.2%
-                       across the whole dial. Rarely worth it bare:
-                       '-e -L 1' is ~5x faster for 99.5% of the gain,
-                       and '-e -E 0' ~80x faster for ~76% of it.
+                       stereo-mode choice instead of pricing them with
+                       a minimal search, and offer all windows
+                       (extremely slow). About 0.06% smaller than the
+                       default on real music, at ~80x the time;
+                       '-e -L 1' is ~3x faster for 95% of that.
   -c, --candidates N   Fully evaluate only the N most promising
                        (window, order) pairs per subframe, ranked by
                        Levinson-Durbin prediction error. 0 = no limit.
@@ -50,13 +48,11 @@ Options:
                        shifts with the budget). 0 fastest, 9 = every
                        candidate and every rung under estimated DP,
                        10-12 = exact DP at increasing depth. Level 3
-                       is the default. Against it, on a 188-track
-                       mix: 0 is +0.15% at 0.8x the time, 6 is
-                       -0.03% at 1.5x, 9 is -0.05% at 5.7x, 10 is
-                       -0.52% at 7.7x, 12 is -0.61% at 24x. Level 10
-                       is the value corner — ten times level 9's
-                       compression for 20% more time — because exact
-                       pricing is worth far more than search depth.
+                       is the default. Against it, on 12 excerpts:
+                       0 is +0.06% at 0.9x the time, 6 is -0.01% at
+                       1.1x, 9 is -0.015% at 2x, 11 is -0.02% at
+                       4x, 12 is -0.04% at 6x. Level 10 is behind
+                       level 3 on both.
                        An explicit -c/-p/-L/-a wins; the level's -a
                        yields to -e/-w rather than erroring.
   -L, --rungs N        Encode only the N most promising of the 8 LPC
@@ -84,11 +80,12 @@ Options:
                        65535 is odd, so no usable grid reaches it;
                        65520 is the largest attainable size, and
                        needs a smallest size that divides it (e.g.
-                       16 or 5040, not 1024). Cost scales with
-                       sum(sizes)/gcd(sizes): the default is 31 block
-                       -samples of work per input sample, and
-                       16,...,32768 is 4095 — about 130x. Best paired
-                       with -e, which prices every choice exactly.
+                       16 or 5040, not 1024). Under -e the cost scales
+                       with sum(sizes)/gcd(sizes): the default is 31
+                       block-samples of work per input sample, and
+                       16,...,32768 is 4095 — about 130x. Without it
+                       each size is tried every quarter of its length,
+                       and a single size costs nothing to choose.
   -n, --no-metadata    Do not copy metadata from input to output
   -a, --adaptive-windows  Add windows chosen from each block's signal
                        statistics to the shortlist. On by default;
@@ -140,13 +137,13 @@ in every case. They differ only in how hard the encoder works to shrink the file
 
 Three knobs control the search:
 
-- **`-e`** switches the block-partitioning DP from granule-based *estimates* to
-  *exact* costs — every (position, block size) pair and every stereo mode is
+- **`-e`** switches the block-partitioning DP from what a *minimal search* of each
+  block finds (one window, one candidate, one precision per signal) to *exact*
+  costs — every (position, block size) pair and every stereo mode is
   fully encoded before the DP chooses — and, at an unlimited candidate budget,
   widens the window set from the 10-window shortlist to all 26 standard windows
   (experimental windows such as `lanczos` stay opt-in via `-w`). Reachable from
-  the effort dial as `-E 10` and up, which is where most of the available
-  compression is.
+  the effort dial as `-E 10` and up.
 - **`-c N`** bounds the per-subframe LPC search. Levinson-Durbin already
   computes the prediction error at each order as a by-product of deriving the
   coefficients; the ranking uses it to estimate every (window, order) pair's
@@ -170,7 +167,11 @@ See `-E` and `-L` in the usage block above; `-c 8 -L 0 -A` reproduces the
 older default.
 
 The two tables below predate that default (they were measured when it was
-plain `-c 8`) and predate the RICE2 residual coding, which shrank 24-bit
+plain `-c 8`), predate the minimal search that prices blocks without `-e` (it
+replaced an estimate from order-8 predictors that chose worse than one fixed
+size on 24-bit music, and closes most of the gap to `-e`: output is 0.41%
+smaller on 27 pieces of 24- and 16-bit stereo, 0.64% on 5 at CD quality, 1.07%
+on 5 in 5.1, for about 3x the time) and predate the RICE2 residual coding, which shrank 24-bit
 output by ~2% across all modes. Read them as the shape of the trade, not as
 current absolute numbers.
 

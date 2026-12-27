@@ -345,9 +345,7 @@ Optimizer::Optimizer(uint32_t channels, uint32_t bps, uint32_t sample_rate,
                           m_dp_candidates.end());
 
     // The node spacing is the GCD: every candidate must be walkable from one
-    // node to another. Validation in main.cpp keeps every entry a multiple of
-    // 16, so the GCD is too — which the estimated path needs, since it indexes
-    // 16-sample granules by node.
+    // node to another.
     uint32_t g = m_dp_candidates.front();
     for (uint32_t c : m_dp_candidates) g = std::gcd(g, c);
     m_dp_step = g;
@@ -875,41 +873,6 @@ static int candidate_slot(uint32_t N)
     return -1;
 }
 
-
-#ifdef FLACOUT_DUMP_BLOCKCOST
-// Offline sink for the block-cost estimator's error: one row per (node, block
-// size) the DP considered, carrying the granule features available at
-// estimation time, the estimate, and the exact encoded cost. The point is to
-// find out whether the estimator's error is *systematic* — a per-block-size
-// bias a five-parameter recalibration could absorb — or content-dependent, in
-// which case it needs a model. Compiles to nothing unless defined; path from
-// FLACOUT_DUMP_PATH, else stderr.
-#include <cstdio>
-namespace {
-struct BlockCostDump {
-    std::FILE* fh = nullptr;
-    std::mutex mu;
-    BlockCostDump() {
-        const char* path = std::getenv("FLACOUT_DUMP_PATH");
-        fh = path ? std::fopen(path, "w") : stderr;
-        if (!fh) fh = stderr;
-        std::fprintf(fh, "node\tstart\tbsize\tch\tbps\test\texact\t"
-                         "energy\ttilt1\ttilt2\tcv2\tmode\testL\testR\testM\testS\n");
-    }
-    ~BlockCostDump() { if (fh && fh != stderr) std::fclose(fh); }
-    void row(size_t node, uint64_t start, uint32_t bsize, uint32_t ch, uint32_t bps,
-             uint32_t est, uint32_t exact, double energy, double t1, double t2,
-             double cv2, int mode, double eL, double eR, double eM, double eS) {
-        std::lock_guard<std::mutex> lk(mu);
-        std::fprintf(fh, "%zu\t%llu\t%u\t%u\t%u\t%u\t%u\t%.6g\t%.6g\t%.6g\t%.6g"
-                         "\t%d\t%.6g\t%.6g\t%.6g\t%.6g\n",
-                     node, (unsigned long long)start, bsize, ch, bps, est, exact,
-                     energy, t1, t2, cv2, mode, eL, eR, eM, eS);
-    }
-};
-BlockCostDump g_block_dump;
-} // namespace
-#endif
 
 #ifdef FLACOUT_DUMP_CANDIDATES
 // Offline training/analysis sink: one row per candidate the ranked scan
@@ -2886,7 +2849,7 @@ SubframeParams Optimizer::optimize_subframe_impl(
             // windowed-domain energy is ~ var_e x sum(w^2), so dividing by the
             // window's energy estimates the absolute residual variance, which
             // the Gaussian entropy 0.5*log2(2*pi*e*var) (the same model
-            // estimate_lpc_bits_fast uses) turns into estimated residual bits.
+            // the ranking's score uses) turns into estimated residual bits.
             // Absolute variance is what makes scores comparable across windows:
             // each window scales the signal differently, so raw err[ord]
             // values are in different units.
@@ -3289,7 +3252,7 @@ SubframeParams Optimizer::optimize_subframe_wide(
 }
 
 // ============================================================
-// DP fast-path: granule precomputation + cost estimation
+// Granule statistics, for the adaptive windows
 // ============================================================
 
 void Optimizer::precompute_granules(
@@ -3301,37 +3264,13 @@ void Optimizer::precompute_granules(
     for (uint32_t c = 0; c < m_channels; ++c)
         for (size_t g = 0; g < num_g; ++g) {
             const int32_t* src = &pcm_data[c][g * 16];
-            for (int i = 0; i <= 8; ++i) {
+            for (int i = 0; i <= 1; ++i) {
                 double s = 0;
                 for (int j = 0; j < 16 - i; ++j) s += (double)src[j] * src[j+i];
                 m_granules[c][g].autoc[i] = s;
             }
         }
 
-}
-
-uint32_t Optimizer::estimate_lpc_bits_fast(
-    int channel, uint32_t n_start, uint32_t n_end, int bps) const
-{
-    double autoc[9] = {};
-    for (uint32_t g = n_start; g < n_end; ++g)
-        for (int i = 0; i <= 8; ++i)
-            autoc[i] += m_granules[channel][g].autoc[i];
-
-    float coeffs[32];
-    compute_lpc_coefficients(autoc, coeffs, 8);
-
-    double err = autoc[0];
-    for (int i = 0; i < 8; ++i) err -= (double)coeffs[i] * autoc[i+1];
-
-    uint32_t bsize = (n_end - n_start) * 16;
-    // +8: subframe header. Frame-level overhead is priced by the DP itself
-    // via FrameWriter::frame_bits, so it must not be baked in here too.
-    if (err <= 0) return 8 + (uint32_t)bps;
-
-    double bps_est = 0.5 * std::log2(2.0 * M_PI * M_E * (err / bsize));
-    if (bps_est < 1.0) bps_est = 1.0;
-    return 8u + (uint32_t)(bsize * bps_est);
 }
 
 detail::Messages& Optimizer::messages() const
@@ -3376,37 +3315,19 @@ void run_parallel(const ParallelFor& pf, size_t n, unsigned nthreads,
 // ============================================================
 //
 // Strategy:
-//   1. Try a small set of candidate block sizes (all powers-of-two and common FLAC sizes).
-//   2. For each candidate, estimate the total encoded bits using the fast granule-based LPC model.
-//   3. Pick the winning block size.
-//   4. Run exhaustive multi-window, multi-mode subframe optimization in parallel on each block.
-//
-// This avoids the O(n × MAX_GRANULES) DP that becomes prohibitive for long files,
-// while still exploring the full block-size search space at a coarse level.
+//   1. Price blocks of a few sizes across the stream: in full under -e, else with
+//      probe_block, whose one candidate per signal costs little and ranks the
+//      sizes nearly as well.
+//   2. Find the cheapest path from the start to the end of the stream (DP).
+//   3. Search the blocks on it in full, in parallel.
 
 std::vector<BlockParams> Optimizer::find_optimal_block_partitioning(
     const std::vector<std::vector<int32_t>>& pcm_data)
 {
-    // Only the estimated path reads the granule cache: estimate_lpc_bits_fast
-    // is called from the !full_search() branch of phase 1, and select_windows
-    // (which already falls back to the configured set on an empty cache) is
-    // gated on m_adaptive && !full_search() in compute_block. Under -e the
-    // cache was built and then never touched, at 4.5 bytes per sample per
-    // channel — 91.5 MB on a 10.2M-sample stereo track, a fifth of that run's
-    // 466 MB peak — plus a single-threaded pass over the whole stream before
-    // any worker starts.
-    //
-    // Nothing reads what this skips, so exact-DP output is unchanged by
-    // construction rather than by measurement.
-    //
-    // FLACOUT_DUMP_BLOCKCOST is the exception: its phase-1 block *does* read
-    // the cache under full_search(), because comparing the estimator against
-    // exact costs is the entire point of that build.
-#ifdef FLACOUT_DUMP_BLOCKCOST
-    precompute_granules(pcm_data);
-#else
-    if (!full_search()) precompute_granules(pcm_data);
-#endif
+    // Only select_windows reads the granule cache, and only without exact pricing.
+    // It is 1 byte per sample per channel, and a single-threaded pass over the
+    // whole stream before any worker starts.
+    if (m_adaptive && !full_search()) precompute_granules(pcm_data);
 
     const size_t total_samples  = pcm_data[0].size();
 
@@ -3501,13 +3422,23 @@ std::vector<BlockParams> Optimizer::find_optimal_block_partitioning(
     const uint32_t remainder = (uint32_t)(total_samples % STEP);
 
     // Phase 1: parallel precomputation -----------------------------------
+    // Where a block of each size may start. Exact pricing tries every node; the
+    // probe one every quarter of the block's length, which keeps 95% of what
+    // every node would give at two thirds of the time.
+    const auto offered = [&](size_t n, size_t c) {
+        const uint64_t start = (uint64_t)n * STEP;
+        if (start + CANDIDATES[c] > total_samples) return false;
+        return full_search() || start % std::max(STEP, CANDIDATES[c] / 4 / STEP * STEP) == 0;
+    };
     struct WorkItem { size_t node; size_t ci; };
     std::vector<WorkItem> work;
-    work.reserve(num_nodes * NUM_CANDS);
-    for (size_t n = 0; n < num_nodes; ++n)
-        for (size_t c = 0; c < NUM_CANDS; ++c)
-            if ((uint64_t)n * STEP + CANDIDATES[c] <= total_samples)
-                work.push_back({n, c});
+    // with one size there is nothing to compare
+    if (full_search() || NUM_CANDS > 1) {
+        work.reserve(num_nodes * NUM_CANDS);
+        for (size_t n = 0; n < num_nodes; ++n)
+            for (size_t c = 0; c < NUM_CANDS; ++c)
+                if (offered(n, c)) work.push_back({n, c});
+    }
 
     // Longest-processing-time-first. Workers pull from one shared counter, so
     // whatever order this vector is in is the order work is handed out. Built
@@ -3539,95 +3470,12 @@ std::vector<BlockParams> Optimizer::find_optimal_block_partitioning(
                 cost_table[node * NUM_CANDS + ci] =
                     compute_block(pcm_data, (uint64_t)node * STEP, CANDIDATES[ci]);
             } else {
-                uint32_t bits = 0;
-                // granules are 16 samples each; nodes are STEP samples
-                // each, and -b validation keeps STEP a multiple of 16
-                static constexpr uint32_t GRANULE_SIZE = 16u;
-                uint32_t g_start = (uint32_t)(node * (STEP / GRANULE_SIZE));
-                uint32_t g_end   = g_start + CANDIDATES[ci] / GRANULE_SIZE;
-                for (uint32_t c = 0; c < m_channels; ++c)
-                    bits += estimate_lpc_bits_fast((int)c, g_start, g_end, (int)m_bps);
-                BlockParams bp{};
-                bp.block_size = CANDIDATES[ci];
-                bp.total_bits = bits;
-                cost_table[node * NUM_CANDS + ci] = bp;
+                const Probe probe = probe_block(pcm_data, (uint64_t)node * STEP, CANDIDATES[ci]);
+                BlockParams& bp = cost_table[node * NUM_CANDS + ci];
+                bp.block_size  = CANDIDATES[ci];
+                bp.stereo_mode = probe.stereo_mode;
+                bp.total_bits  = probe.bits;
             }
-#ifdef FLACOUT_DUMP_BLOCKCOST
-            // Phase-0 dataset: what the DP's estimator claimed for this
-            // (node, block size) against what encoding it actually
-            // costs. Both numbers are subframe payload bits on the same
-            // footing — frame_bits() adds the header afterwards to
-            // whichever the DP used — so they are directly comparable.
-            //
-            // Cost is why this is a separate build: it evaluates every
-            // candidate exactly *and* estimates it, so a dump run does
-            // the work of -e plus the estimator.
-            {
-                static constexpr uint32_t GS = 16u;
-                const uint32_t bsize = CANDIDATES[ci];
-                const uint32_t g0 = (uint32_t)(node * (STEP / GS));
-                const uint32_t g1 = g0 + bsize / GS;
-                uint32_t est = 0;
-                for (uint32_t ch = 0; ch < m_channels; ++ch)
-                    est += estimate_lpc_bits_fast((int)ch, g0, g1, (int)m_bps);
-                const BlockParams exact = full_search()
-                    ? cost_table[node * NUM_CANDS + ci]
-                    : compute_block(pcm_data, (uint64_t)node * STEP, bsize);
-
-                // Span features, all from the granule cache — no PCM
-                // pass. cv2 of granule energy is the transient measure
-                // -a already uses; the lag ratios are spectral tilt.
-                double e_sum = 0.0, e_sq = 0.0, a1 = 0.0, a2 = 0.0, a0 = 0.0;
-                for (uint32_t g = g0; g < g1; ++g) {
-                    const double e = m_granules[0][g].autoc[0];
-                    e_sum += e; e_sq += e * e;
-                    a0 += e; a1 += m_granules[0][g].autoc[1];
-                    a2 += m_granules[0][g].autoc[2];
-                }
-                const double n  = (double)(g1 - g0);
-                const double mu = e_sum / n;
-                const double cv2 = (mu > 0.0) ? (e_sq / n - mu * mu) / (mu * mu) : 0.0;
-                // Per-mode estimates, computed straight from PCM so
-                // the shipping estimator is untouched. This is what
-                // says *which* term is wrong, rather than only that
-                // the total is: two attempts at a stereo term were
-                // reverted for want of exactly this breakdown.
-                double eL = 0, eR = 0, eM = 0, eS = 0;
-                if (m_channels == 2) {
-                    const uint64_t s0 = (uint64_t)node * STEP;
-                    auto est_of = [&](int which) {
-                        double ac[9] = {};
-                        for (uint32_t i = 0; i + 8 < bsize; ++i) {
-                            const int64_t L = pcm_data[0][s0 + i];
-                            const int64_t R = pcm_data[1][s0 + i];
-                            const double v = which == 0 ? (double)L : which == 1 ? (double)R
-                                           : which == 2 ? (double)((L + R) >> 1) : (double)(L - R);
-                            for (int k = 0; k <= 8; ++k) {
-                                const int64_t L2 = pcm_data[0][s0 + i + k];
-                                const int64_t R2 = pcm_data[1][s0 + i + k];
-                                const double w = which == 0 ? (double)L2 : which == 1 ? (double)R2
-                                               : which == 2 ? (double)((L2 + R2) >> 1) : (double)(L2 - R2);
-                                ac[k] += v * w;
-                            }
-                        }
-                        float c[32];
-                        compute_lpc_coefficients(ac, c, 8);
-                        double e = ac[0];
-                        for (int k = 0; k < 8; ++k) e -= (double)c[k] * ac[k+1];
-                        if (e <= 0) return 8.0 + (double)m_bps;
-                        double bp = 0.5 * std::log2(2.0*M_PI*M_E*(e/bsize));
-                        if (bp < 1.0) bp = 1.0;
-                        return 8.0 + bsize * bp;
-                    };
-                    eL = est_of(0); eR = est_of(1); eM = est_of(2); eS = est_of(3);
-                }
-                g_block_dump.row(node, (uint64_t)node * STEP, bsize,
-                                 m_channels, m_bps, est, exact.total_bits,
-                                 a0, (a0 > 0 ? a1 / a0 : 0.0),
-                                 (a0 > 0 ? a2 / a0 : 0.0), cv2,
-                                 exact.stereo_mode, eL, eR, eM, eS);
-            }
-#endif
             size_t d = done.fetch_add(1, std::memory_order_relaxed) + 1;
             if (m_verbose && (d % 10 == 0 || d == work.size()))
                 messages().progress(d, work.size(), true);
@@ -3837,7 +3685,7 @@ std::vector<BlockParams> Optimizer::find_optimal_block_partitioning(
         for (size_t c = 0; c < NUM_CANDS; ++c) {
             size_t j = i + CANDIDATES[c] / STEP;
             if (j > num_nodes) continue;
-            if ((uint64_t)i * STEP + CANDIDATES[c] > total_samples) continue;
+            if (!offered(i, c)) continue;
             uint64_t cost = dp[i] + FrameWriter::frame_bits(
                                         (uint64_t)i * STEP, CANDIDATES[c],
                                         m_sample_rate,
@@ -3880,7 +3728,9 @@ std::vector<BlockParams> Optimizer::find_optimal_block_partitioning(
                               "Optimizing " + std::to_string(path.size()) + " selected blocks...");
         run_parallel(m_parallel_for, path.size(), nthreads, [&](size_t idx) {
             auto [node, ci] = path[idx];
-            result[idx] = compute_block(pcm_data, (uint64_t)node * STEP, CANDIDATES[ci]);
+            const BlockParams& priced = cost_table[node * NUM_CANDS + ci];
+            result[idx] = compute_block(pcm_data, (uint64_t)node * STEP, CANDIDATES[ci],
+                                        priced.block_size != 0 ? priced.stereo_mode : -1);
             size_t d = done.fetch_add(1, std::memory_order_relaxed) + 1;
             if (m_verbose && (d % 10 == 0 || d == path.size()))
                 messages().progress(d, path.size(), false);
@@ -4019,9 +3869,109 @@ std::vector<WindowType> Optimizer::select_windows(
     return def;
 }
 
-BlockParams Optimizer::compute_block(
+// The 4 stereo modes draw from only 4 distinct channel signals. S=L-R alone
+// appears in modes 8/9/10, so each one is built, and searched, at most once.
+namespace {
+enum { SIG_L = 0, SIG_R, SIG_S, SIG_M };
+
+class StereoSignals {
+public:
+    StereoSignals(const std::vector<std::vector<int32_t>>& pcm_data, uint64_t start,
+                  uint32_t block_size, uint32_t bps)
+        : m_left(&pcm_data[0][start]), m_right(&pcm_data[1][start]),
+          m_size(block_size), m_bps(bps) {}
+
+    const int32_t* get(int sig, uint32_t& sig_bps) {
+        sig_bps = m_bps;
+        if (sig == SIG_L) return m_left;
+        if (sig == SIG_R) return m_right;
+        if (sig == SIG_S) {
+            sig_bps = m_bps + 1;
+            if (m_side.empty()) {
+                m_side.resize(m_size);
+                for (uint32_t k = 0; k < m_size; ++k)
+                    m_side[k] = (int32_t)((int64_t)m_left[k] - (int64_t)m_right[k]);
+            }
+            return m_side.data();
+        }
+        if (m_mid.empty()) {
+            m_mid.resize(m_size);
+            for (uint32_t k = 0; k < m_size; ++k)
+                m_mid[k] = (int32_t)(((int64_t)m_left[k] + (int64_t)m_right[k]) >> 1);
+        }
+        return m_mid.data();
+    }
+
+    // the side of 32-bit samples takes 33
+    const int64_t* side64() {
+        if (m_side64.empty()) {
+            m_side64.resize(m_size);
+            for (uint32_t k = 0; k < m_size; ++k)
+                m_side64[k] = (int64_t)m_left[k] - (int64_t)m_right[k];
+        }
+        return m_side64.data();
+    }
+
+private:
+    const int32_t*       m_left;
+    const int32_t*       m_right;
+    uint32_t             m_size;
+    uint32_t             m_bps;
+    std::vector<int32_t> m_side, m_mid;
+    std::vector<int64_t> m_side64;
+};
+
+// (ch0, ch1) signal pair per stereo mode
+std::pair<int, int> mode_sigs(int mode) {
+    switch (mode) {
+        case 0:  return { SIG_L, SIG_R };
+        case 8:  return { SIG_L, SIG_S };
+        case 9:  return { SIG_S, SIG_R };
+        default: return { SIG_M, SIG_S }; // mode 10
+    }
+}
+} // namespace
+
+// A minimal search, one candidate of one window per signal. It picks the
+// stereo mode: an order-2 fixed predictor picked it badly enough to lose 0.1%,
+// this recovers 97% of it at 1.15x. It also tells the DP what a block costs.
+Optimizer::Probe Optimizer::probe_block(
     const std::vector<std::vector<int32_t>>& pcm_data,
     uint64_t sample_start, uint32_t block_size) const
+{
+    static const std::vector<WindowType> windows = {WindowType::TUKEY_050};
+    Probe best;
+    if (m_channels != 2) {
+        for (uint32_t c = 0; c < m_channels; ++c)
+            best.bits += optimize_subframe(&pcm_data[c][sample_start], block_size, m_bps,
+                                           windows, 1, 0, 1, 0).bits_cost;
+        return best;
+    }
+
+    StereoSignals signals(pcm_data, sample_start, block_size, m_bps);
+    uint32_t cost[4];
+    for (int sig = 0; sig < 4; ++sig) {
+        if (sig == SIG_S && m_bps == 32) {
+            cost[sig] = optimize_subframe_wide(signals.side64(), block_size, 33, windows,
+                                               1, 0, 1, 0).bits_cost;
+        } else {
+            uint32_t sig_bps;
+            const int32_t* smp = signals.get(sig, sig_bps);
+            cost[sig] = optimize_subframe(smp, block_size, sig_bps, windows, 1, 0, 1, 0).bits_cost;
+        }
+    }
+    best.bits = std::numeric_limits<uint32_t>::max();
+    for (int mode : {0, 8, 9, 10}) {
+        const auto [sig0, sig1] = mode_sigs(mode);
+        const uint32_t bits = cost[sig0] + cost[sig1];
+        if (bits < best.bits) best = { bits, mode };
+    }
+    return best;
+}
+
+BlockParams Optimizer::compute_block(
+    const std::vector<std::vector<int32_t>>& pcm_data,
+    uint64_t sample_start, uint32_t block_size, int stereo_mode) const
 {
     BlockParams bp{};
     bp.block_size = block_size;
@@ -4060,42 +4010,7 @@ BlockParams Optimizer::compute_block(
     if (m_channels == 2) {
         uint32_t best_bits = std::numeric_limits<uint32_t>::max();
 
-        // the 4 stereo modes draw from only 4 distinct channel signals; S=L-R
-        // alone appears in modes 8/9/10, so optimize each signal at most once.
-        enum { SIG_L = 0, SIG_R, SIG_S, SIG_M };
-        std::vector<int32_t> side, mid;
-        std::vector<int64_t> side64;
-        auto sig_data = [&](int sig, uint32_t& sig_bps) -> const int32_t* {
-            sig_bps = m_bps;
-            if (sig == SIG_L) return &pcm_data[0][sample_start];
-            if (sig == SIG_R) return &pcm_data[1][sample_start];
-            if (sig == SIG_S) {
-                sig_bps = m_bps + 1;
-                if (side.empty()) {
-                    side.resize(block_size);
-                    for (uint32_t k = 0; k < block_size; ++k)
-                        side[k] = (int32_t)((int64_t)pcm_data[0][sample_start + k]
-                                          - (int64_t)pcm_data[1][sample_start + k]);
-                }
-                return side.data();
-            }
-            if (mid.empty()) {
-                mid.resize(block_size);
-                for (uint32_t k = 0; k < block_size; ++k)
-                    mid[k] = (int32_t)(((int64_t)pcm_data[0][sample_start + k]
-                                      + (int64_t)pcm_data[1][sample_start + k]) >> 1);
-            }
-            return mid.data();
-        };
-        auto sig_side64 = [&]() -> const int64_t* {
-            if (side64.empty()) {
-                side64.resize(block_size);
-                for (uint32_t k = 0; k < block_size; ++k)
-                    side64[k] = (int64_t)pcm_data[0][sample_start + k]
-                              - (int64_t)pcm_data[1][sample_start + k];
-            }
-            return side64.data();
-        };
+        StereoSignals signals(pcm_data, sample_start, block_size, m_bps);
 
         bool           have[4] = { false, false, false, false };
         SubframeParams cache[4];
@@ -4103,55 +4018,19 @@ BlockParams Optimizer::compute_block(
         auto get_sig = [&](int sig) -> const SubframeParams& {
             if (have[sig]) return cache[sig];
             if (sig == SIG_S && m_bps == 32) {
-                cache[sig] = optimize_subframe_wide(sig_side64(), block_size, 33, wins, m_max_candidates, patience, m_precision_rungs, m_lattice_sweeps);
+                cache[sig] = optimize_subframe_wide(signals.side64(), block_size, 33, wins, m_max_candidates, patience, m_precision_rungs, m_lattice_sweeps);
             } else {
                 uint32_t sig_bps;
-                const int32_t* smp = sig_data(sig, sig_bps);
+                const int32_t* smp = signals.get(sig, sig_bps);
                 cache[sig] = optimize_subframe(smp, block_size, sig_bps, wins, m_max_candidates, patience, m_precision_rungs, m_lattice_sweeps, m_batch_pricer ? &m_batch_pricer : nullptr);
             }
             have[sig] = true;
             return cache[sig];
         };
 
-        // (ch0, ch1) signal pair per stereo mode
-        auto mode_sigs = [](int mode) -> std::pair<int,int> {
-            switch (mode) {
-                case 0:  return { SIG_L, SIG_R };
-                case 8:  return { SIG_L, SIG_S };
-                case 9:  return { SIG_S, SIG_R };
-                default: return { SIG_M, SIG_S }; // mode 10
-            }
-        };
-
         std::vector<int> modes_to_test = {0, 8, 9, 10};
-        if (!full_search()) {
-            // a minimal search over all four signals picks the mode; an order-2 fixed
-            // predictor picked it badly enough to lose 0.1%, this recovers 97% of it at 1.15x
-            static const std::vector<WindowType> probe_windows = {WindowType::TUKEY_050};
-            uint32_t probe[4];
-            for (int sig = 0; sig < 4; ++sig) {
-                if (sig == SIG_S && m_bps == 32) {
-                    probe[sig] = optimize_subframe_wide(sig_side64(), block_size, 33, probe_windows,
-                                                        1, 0, 1, 0).bits_cost;
-                } else {
-                    uint32_t sig_bps;
-                    const int32_t* smp = sig_data(sig, sig_bps);
-                    probe[sig] = optimize_subframe(smp, block_size, sig_bps, probe_windows,
-                                                   1, 0, 1, 0).bits_cost;
-                }
-            }
-            uint64_t best_est = std::numeric_limits<uint64_t>::max();
-            int best_mode = 0;
-            for (int mode : modes_to_test) {
-                auto [sig0, sig1] = mode_sigs(mode);
-                const uint64_t cost = (uint64_t)probe[sig0] + probe[sig1];
-                if (cost < best_est) {
-                    best_est = cost;
-                    best_mode = mode;
-                }
-            }
-            modes_to_test = {best_mode};
-        }
+        if (!full_search())
+            modes_to_test = {stereo_mode >= 0 ? stereo_mode : probe_block(pcm_data, sample_start, block_size).stereo_mode};
 
         for (int mode : modes_to_test) {
             auto [sig0, sig1] = mode_sigs(mode);

@@ -13,13 +13,11 @@ static void print_usage(const char* prog) {
         << "Usage: " << prog << " [options] <input.flac> [output.flac]\n"
         << "Options:\n"
         << "  -e, --exhaustive     Exact search: fully encode every block-size and\n"
-        << "                       stereo-mode choice instead of estimating them,\n"
-        << "                       and offer all windows (extremely slow).\n"
-        << "                       Worth far more than any -E level: 0.6% (24-bit)\n"
-        << "                       to 2.3% (16-bit) on real music, against ~0.2%\n"
-        << "                       across the whole dial. Rarely worth it bare:\n"
-        << "                       '-e -L 1' is ~5x faster for 99.5% of the gain,\n"
-        << "                       and '-e -E 0' ~80x faster for ~76% of it.\n"
+        << "                       stereo-mode choice instead of pricing them with\n"
+        << "                       a minimal search, and offer all windows\n"
+        << "                       (extremely slow). About 0.06% smaller than the\n"
+        << "                       default on real music, at ~80x the time;\n"
+        << "                       '-e -L 1' is ~3x faster for 95% of that.\n"
         << "  -c, --candidates N   Fully evaluate only the N most promising\n"
         << "                       (window, order) pairs per subframe, ranked by\n"
         << "                       Levinson-Durbin prediction error. 0 = no limit.\n"
@@ -38,13 +36,11 @@ static void print_usage(const char* prog) {
         << "                       shifts with the budget). 0 fastest, 9 = every\n"
         << "                       candidate and every rung under estimated DP,\n"
         << "                       10-12 = exact DP at increasing depth. Level 3\n"
-        << "                       is the default. Against it, on a 188-track\n"
-        << "                       mix: 0 is +0.15% at 0.8x the time, 6 is\n"
-        << "                       -0.03% at 1.5x, 9 is -0.05% at 5.7x, 10 is\n"
-        << "                       -0.52% at 7.7x, 12 is -0.61% at 24x. Level 10\n"
-        << "                       is the value corner — ten times level 9's\n"
-        << "                       compression for 20% more time — because exact\n"
-        << "                       pricing is worth far more than search depth.\n"
+        << "                       is the default. Against it, on 12 excerpts:\n"
+        << "                       0 is +0.06% at 0.9x the time, 6 is -0.01% at\n"
+        << "                       1.1x, 9 is -0.015% at 2x, 11 is -0.02% at\n"
+        << "                       4x, 12 is -0.04% at 6x. Level 10 is behind\n"
+        << "                       level 3 on both.\n"
         << "                       An explicit -c/-p/-L/-a wins; the level's -a\n"
         << "                       yields to -e/-w rather than erroring.\n"
         << "  -L, --rungs N        Encode only the N most promising of the 8 LPC\n"
@@ -72,11 +68,12 @@ static void print_usage(const char* prog) {
         << "                       65535 is odd, so no usable grid reaches it;\n"
         << "                       65520 is the largest attainable size, and\n"
         << "                       needs a smallest size that divides it (e.g.\n"
-        << "                       16 or 5040, not 1024). Cost scales with\n"
-        << "                       sum(sizes)/gcd(sizes): the default is 31 block\n"
-        << "                       -samples of work per input sample, and\n"
-        << "                       16,...,32768 is 4095 — about 130x. Best paired\n"
-        << "                       with -e, which prices every choice exactly.\n"
+        << "                       16 or 5040, not 1024). Under -e the cost scales\n"
+        << "                       with sum(sizes)/gcd(sizes): the default is 31\n"
+        << "                       block-samples of work per input sample, and\n"
+        << "                       16,...,32768 is 4095 — about 130x. Without it\n"
+        << "                       each size is tried every quarter of its length,\n"
+        << "                       and a single size costs nothing to choose.\n"
         << "  -n, --no-metadata    Do not copy metadata from input to output\n"
         << "  -a, --adaptive-windows  Add windows chosen from each block's signal\n"
         << "                       statistics to the shortlist. On by default;\n"
@@ -314,10 +311,9 @@ int main(int argc, char* argv[]) {
                     return EXIT_FAILURE;
                 }
                 // 16 is FLAC's minimum; 65535 is the maximum a 16-bit
-                // STREAMINFO field can hold, but the DP needs multiples of 16
-                // (its nodes sit on a grid whose spacing divides every
-                // candidate, and the estimated path indexes 16-sample
-                // granules), so 65520 is the largest reachable size.
+                // STREAMINFO field can hold, but blocks have to start on the
+                // 16-sample granules the adaptive windows read, so 65520 is
+                // the largest reachable size.
                 if (v < 16 || v > 65520) {
                     std::cerr << "Error: -b: block size " << v
                               << " out of range [16, 65520].\n";

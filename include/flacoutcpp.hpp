@@ -111,7 +111,7 @@ struct Config {
      * @brief Exact-search mode: price every block-partitioning choice exactly.
      *
      * When true, every (position, block size) pair in the partitioning DP is
-     * fully encoded rather than estimated from granule autocorrelations, all
+     * fully encoded rather than priced by a minimal search, all
      * four stereo modes are fully evaluated per block, and the default window
      * set widens to all 26 standard windows. Can be extremely slow.
      *
@@ -369,7 +369,10 @@ bool optimise(const std::string& input_path,
  *        @ref Config::adaptive_windows from an effort level 0-9.
  *
  * The levels are points measured on the size/time frontier of the 188-track
- * master mix (`bench/fixtures/master_1s_mix.flac`), lowest effort first:
+ * master mix (`bench/fixtures/master_1s_mix.flac`), lowest effort first. That
+ * was before blocks were priced by a minimal search, which takes most of the
+ * time of the lower levels (level 0 now takes 0.9x level 3's, level 9 2x)
+ * and leaves the order of the sizes as it was:
  *
  * Sizes are relative to **level 3, which is the default**; times are for the
  * master mix.
@@ -402,8 +405,8 @@ bool optimise(const std::string& input_path,
  * candidate pool saturates — the dial's range is bounded by the estimated DP
  * it lives in, not by the levels.
  *
- * Levels 0-2 are bunched in time because fixed work (decode, MD5, the
- * granule DP) floors the runtime — the dial cannot go below that.
+ * The lower levels are bunched in time because fixed work (decode, MD5,
+ * pricing the blocks) floors the runtime — the dial cannot go below that.
  *
  * @param cfg    Configuration to modify in place.
  * @param level  Effort level; out-of-range values are rejected.
@@ -413,16 +416,11 @@ bool optimise(const std::string& input_path,
  *       2 x @ref Config::max_candidates default — what every level was
  *       measured with. Patience 0 measured off the frontier at equal time, so
  *       the dial does not go there.
- * @note These levels tune the search *within* a mode. They are measured under
- *       the estimated DP and are not a substitute for @ref Config::exhaustive,
- *       which is worth an order of magnitude more (0.59% on 24-bit music,
- *       2.32% on 16-bit, against ~0.1% for this whole dial). Under
- *       @ref Config::exhaustive the levels still apply, and level 0 (a
- *       2-candidate search under exact pricing) reaches ~76% of a full
- *       exhaustive run's gain at ~80x less time. To keep nearly all of it
- *       instead, leave @ref Config::max_candidates at 0 and set
- *       @ref Config::precision_rungs to 1: ~99.5% of the gain at ~5x less
- *       time.
+ * @note These levels tune the search *within* a mode, and compose with
+ *       @ref Config::exhaustive. That one takes about 80x the default's time
+ *       for 0.06% on real music; with @ref Config::max_candidates left at 0 and
+ *       @ref Config::precision_rungs set to 1 it keeps ~95% of that at a third
+ *       of its time.
  * @note Adaptive windows contradict @ref Config::exhaustive and an explicit
  *       @ref Config::windows list, each of which defines its own window set.
  *       This function reads both and declines to set @ref

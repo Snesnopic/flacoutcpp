@@ -372,7 +372,7 @@ public:
      * @brief Offer input frames to the partitioning DP as alternative edges.
      *
      * Exact-DP mode only (the estimated DP would compare exact reuse costs
-     * against granule estimates, biasing the partition toward copying);
+     * against what a minimal search finds, biasing the partition toward copying);
      * ignored otherwise. Blocks chosen from these edges come back with
      * BlockParams::reuse_index set instead of encoded parameters.
      */
@@ -447,15 +447,10 @@ public:
 private:
     /// @cond INTERNAL
 
-    // --- DP fast-path helpers (granule-based autocorrelation cache) ----------
-    // Lags 0..8 only: estimate_lpc_bits_fast runs Levinson at fixed order 8,
-    // which never reads past autoc[8].
-    struct Granule { double autoc[9]; }; ///< Cached autocorrelation for one 16-sample granule.
+    // --- Granule statistics, for select_windows -----------------------------
+    struct Granule { double autoc[2]; }; ///< Energy and lag-1 autocorrelation of 16 samples.
     std::vector<std::vector<Granule>> m_granules;
     void precompute_granules(const std::vector<std::vector<int32_t>>& pcm_data);
-    [[nodiscard]] uint32_t estimate_lpc_bits_fast(int channel,
-                                    uint32_t n_start, uint32_t n_end,
-                                    int bps) const;
 
     // --- Exact subframe cost ------------------------------------------------
     [[nodiscard]] static uint32_t estimate_subframe_cost(
@@ -495,7 +490,7 @@ private:
         const double* autoc, float out_coeffs[][32], int max_order,
         double* out_err = nullptr);
 
-    /// Single-order Levinson-Durbin wrapper (used in granule fast-path).
+    /// Single-order Levinson-Durbin wrapper.
     static void compute_lpc_coefficients(
         const double* autoc, float* out_coeffs, int order);
 
@@ -504,10 +499,17 @@ private:
         const int32_t* samples, uint32_t N, int wasted_bits,
         WindowType wt, double* out);
 
-    /// Optimized BlockParams for one frame (can use heuristic or exhaustive).
-    [[nodiscard]] BlockParams compute_block(
+    /// What a block costs with a minimal search, and the stereo mode it picks.
+    struct Probe { uint32_t bits = 0; int stereo_mode = 0; };
+    [[nodiscard]] Probe probe_block(
         const std::vector<std::vector<int32_t>>& pcm_data,
         uint64_t sample_start, uint32_t block_size) const;
+
+    /// Optimized BlockParams for one frame (can use heuristic or exhaustive).
+    /// @p stereo_mode is the one its probe picked, or -1 to probe it here.
+    [[nodiscard]] BlockParams compute_block(
+        const std::vector<std::vector<int32_t>>& pcm_data,
+        uint64_t sample_start, uint32_t block_size, int stereo_mode = -1) const;
 
     /// Adaptive per-subframe window selection (estimated-DP modes only):
     /// pick a 4-window set for the block spanning [sample_start,
@@ -536,7 +538,7 @@ private:
     unsigned              m_lattice_sweeps;
 
     /// DP block-size ladder, ascending. Every entry is a multiple of
-    /// m_dp_step (itself a multiple of the 16-sample granule), because the DP
+    /// m_dp_step (itself a multiple of 16), because the DP
     /// places nodes every m_dp_step samples and each edge spans exactly one
     /// candidate — a size that is not a multiple of the step could never land
     /// on a node. That is also why 65535 is unreachable: it is odd.
@@ -544,12 +546,12 @@ private:
     uint32_t              m_dp_step = 1024;
     std::vector<ReuseEdge> m_reuse_edges;
 
-    /// True when block costs come from real encodes rather than the granule
-    /// estimate: exact DP, all four stereo modes, full precision sweep.
+    /// True when block costs come from full searches rather than minimal ones:
+    /// exact DP, all four stereo modes, full precision sweep.
     /// Ranked search is cheap enough per block to afford all of that.
     // Exact-DP mode: every (node, candidate) block in the partitioning DP is
     // fully encoded (and all four stereo modes evaluated), rather than priced
-    // by the granule estimates. Orthogonal to m_max_candidates, which bounds
+    // by a minimal search. Orthogonal to m_max_candidates, which bounds
     // the per-subframe LPC search depth in every mode.
     [[nodiscard]] bool full_search() const { return m_exhaustive; }
 

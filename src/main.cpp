@@ -127,7 +127,7 @@ static std::vector<std::string> split_csv(const std::string& s) {
 }
 
 int main(int argc, char* argv[]) {
-    if (argc < 2) { print_usage(argv[0]); return EXIT_FAILURE; }
+    if (argc < 2) { print_usage(argv[0]); return EXIT_SUCCESS; }
 
     flacoutcpp::Config cfg;
     std::vector<std::string> positional;
